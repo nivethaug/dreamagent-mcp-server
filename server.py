@@ -1011,6 +1011,14 @@ def dreamagent_create_project(
     DESCRIPTION = the refined creation brief. Act as a Creative
     Director / Product Manager, not an architect.
 
+    THREE.JS / WEBGL SIGNAL: if the site genuinely needs real 3D/WebGL
+    (3D scenes, games, product configurators, 3D visualization), the
+    description MUST contain the exact word "three.js" (e.g. "Includes
+    interactive 3D scenes built with three.js") — the platform installs
+    the 3D stack based on that word. Include it ONLY when genuinely
+    needed; regular websites must never include it. When included, also
+    mention the 3D usage in one clause of the description.
+
     Create a concise but complete description of WHAT should be built:
     - product vision and target audience
     - user experience and core functionality
