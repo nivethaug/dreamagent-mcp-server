@@ -517,16 +517,49 @@ def dreamagent_list_superpowers() -> str:
             + "\n".join(lines))
 
 
-@mcp.tool(title="List project files", annotations=_READ_ONLY)
-def dreamagent_list_files(project_id: int) -> str:
+_MAX_LISTED_FILES = 500
+# Installed or generated, never edited by hand.
+_GENERATED_DIRS = {"node_modules", "__pycache__", "venv", "dist", "coverage"}
+
+
+def _source_files(tree) -> tuple:
+    """Flatten the API's file tree -> ([(full path, size)], {skipped folders}).
+
+    Full paths are built from the folder names: the API reports a nested
+    node's path relative to its own parent, not to the project.
     """
-    List the file tree of a DreamAgent project (source files only —
-    hidden files like .env are excluded). Use before reading or editing
-    a file to find the correct path.
+    files, hidden = [], set()
+
+    def walk(nodes, prefix):
+        for n in nodes or []:
+            full = prefix + (n.get("name") or str(n["path"]).rsplit("/", 1)[-1])
+            if n.get("type") != "folder":
+                files.append((full, n.get("size")))
+            elif n.get("name") in _GENERATED_DIRS:
+                hidden.add(full)
+            else:
+                walk(n.get("children"), full + "/")
+
+    walk(tree, "")
+    return files, hidden
+
+
+@mcp.tool(title="List project files", annotations=_READ_ONLY)
+def dreamagent_list_files(project_id: int, folder: str = "") -> str:
+    """
+    List the source files of a DreamAgent project with their full
+    project-relative paths and sizes. Installed packages and generated
+    output (node_modules, dist, caches) and hidden files like .env are left
+    out. Long listings are cut with a notice; folder narrows them.
+
+    Args:
+        project_id: the project.
+        folder: optional project-relative folder, e.g. "frontend/src".
     """
     try:
         _bind_request_token()
         tree = client().list_files(project_id)
+        files, hidden = _source_files(tree)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
     except ToolError:
@@ -534,18 +567,25 @@ def dreamagent_list_files(project_id: int) -> str:
     except Exception as e:
         raise _unexpected(e, "List project files") from e
 
-    lines = []
-    def walk(nodes, depth):
-        for n in nodes:
-            kind = 'dir ' if n.get('type') == 'folder' else 'file'
-            size = n.get('size')
-            lines.append(f"{'  ' * depth}[{kind}] {n['path']}" + (f" ({size}B)" if kind == 'file' and size is not None else ""))
-            if n.get('children'):
-                walk(n['children'], depth + 1)
-    walk(tree, 0)
-    if not lines:
+    where = folder.strip().strip("/")
+    if where:
+        files = [f for f in files if f[0].startswith(where + "/")]
+        if not files:
+            raise ToolError(
+                f"No source files under '{where}' in project {project_id}. "
+                "Check the folder path, or leave folder empty for all files.")
+    if not files:
         return "No files found."
-    return f"Project {project_id} files:\n" + "\n".join(lines[:200])
+    out = f"Project {project_id} files" + (f" under {where}" if where else "")
+    out += f" ({len(files)}):\n" + "\n".join(
+        path + (f" ({size}B)" if size is not None else "")
+        for path, size in files[:_MAX_LISTED_FILES])
+    if len(files) > _MAX_LISTED_FILES:
+        out += (f"\n... list cut: showing {_MAX_LISTED_FILES} of {len(files)} files. "
+                "Pass folder to see one part of the project.")
+    if hidden:
+        out += "\nNot listed (installed or generated): " + ", ".join(sorted(hidden)[:10])
+    return out
 
 
 @mcp.tool(title="Read a project file", annotations=_READ_ONLY)
