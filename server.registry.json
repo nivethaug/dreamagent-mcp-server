@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.nivethaug/dreamagent",
   "title": "DreamAgent",
-  "description": "Build and deploy websites, Telegram and Discord bots from chat via the DreamAgent platform.",
+  "description": "Build and deploy websites, Telegram and Discord bots, and AI agents from chat via the DreamAgent platform.",
   "version": "1.0.0",
   "websiteUrl": "https://dreamagent.cloud",
   "repository": {

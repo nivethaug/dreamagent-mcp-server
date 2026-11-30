@@ -54,8 +54,8 @@ power to your AI chat, so:
 | `dreamagent_list_commits` | Version history (hash, message, status) — restorable in the dashboard |
 | `dreamagent_build_publish` | Rebuild and publish the project (confirm-gated) |
 | `dreamagent_design_mode` | Upload a design image → agent redesigns the UI to match it |
-| `dreamagent_screenshot_website` | Screenshot any public page (returns the image + URL) |
-| `dreamagent_list_superpowers` | The project's AI tool catalog (song, image, video tools) |
+| `dreamagent_screenshot_website` | Screenshots DreamAgent-hosted sites only (allowlisted to DreamAgent IPs, DNS-pinned, egress firewalled) — returns the image + URL |
+| `dreamagent_list_superpowers` | The project's add-on tool catalog (processing utilities; media-generation add-ons are not exposed via MCP) |
 | `dreamagent_list_project_env` | Project env var names (values masked, secrets hidden) |
 | `dreamagent_list_global_integrations` | Which providers the account owner connected |
 
@@ -73,8 +73,8 @@ Google).
 
 **As a custom connector:**
 
-1. In DreamAgent → **Settings → Connect to ChatGPT** → **Create Key** → copy
-   the full URL (it contains your key)
+1. In DreamAgent → **Settings → Connect to ChatGPT, Claude & other apps** →
+   **Create Key** → copy the full URL (it contains your key)
 2. ChatGPT → **Settings → Apps & Connectors → Advanced** → **Add custom connector**
 3. Paste the URL as the **MCP Server URL**, choose **OAuth** (or *No
    authentication* — the key rides in the URL), save
@@ -103,9 +103,10 @@ Click **Connect**, sign in with DreamAgent, done.
 }
 ```
 
-Auth is OAuth 2.1 (authorization-code + PKCE, RFC 7591 dynamic registration)
-— or pass a DreamAgent API key as `Authorization: Bearer da_...` /
-`?key=da_...`.
+Auth is OAuth 2.1 (authorization-code + PKCE, RFC 7591 dynamic registration):
+the client asks you to sign in with DreamAgent the first time it connects, and
+keeps the connection alive with short-lived tokens after that. API clients may
+instead send a DreamAgent API key as `Authorization: Bearer da_...`.
 
 ## Example prompts
 
@@ -126,7 +127,7 @@ ChatGPT / Claude / Glama
    │  MCP (streamable HTTP) + OAuth 2.1
    ▼
 mcp.dreamagent.cloud ── this server (FastMCP)
-   │  per-request Bearer = the user's own DreamAgent API key
+   │  per-request Bearer = OAuth access token (or a DreamAgent API key)
    ▼
 api.dreamagent.cloud ── DreamAgent platform
    └── agent writes code → tests → rebuild → deploy → git commit
@@ -137,19 +138,32 @@ plan limits and AI-credit billing apply exactly as in the dashboard.
 
 ## Security & privacy
 
-- **Your key, your account.** OAuth issues a revocable DreamAgent API key
-  (`da_...`) at connect time — visible and revocable any time in
-  *Settings → Connect to ChatGPT*. Revoking disconnects that client instantly;
-  other clients keep working.
+- **Short-lived tokens.** Signing in creates a named connection key in your
+  DreamAgent account (e.g. *Claude via MCP, 2026-11-28*). That key never leaves
+  the server: the client only ever holds a **1-hour access token** and a
+  **refresh token that rotates on every use** (valid for 30 days of inactivity,
+  180 days at most). A refresh token that was already used again outside a
+  30-second grace window ends the whole connection.
+- **Your account, your control.** Every request runs as you, with your plan
+  and credits. Revoke the connection key any time in DreamAgent → *Settings*:
+  that client is signed out within a minute and has to sign in again; your
+  other connections keep working.
 - **OAuth done right.** Authorization-code + **PKCE (S256) mandatory**,
   single-use 120-second codes, redirect-URI allowlists (loopback per RFC 8252),
-  login rate-limiting, secrets validated when presented. Client registrations
+  login rate-limiting, client secrets hashed and validated when presented.
+  Every unauthenticated request to `/mcp` gets `401` with
+  `WWW-Authenticate: Bearer resource_metadata=…` — the standard signal that
+  makes an MCP client start the sign-in. Client registrations and connections
   persist across restarts.
 - **No secrets in chat.** Bot tokens for Telegram/Discord travel over HTTPS
   to DreamAgent and are stored server-side as project env vars — the same as
   the dashboard's create dialog. The MCP server never logs credentials.
-- **Tokens are never stored** by this server — it forwards the caller's own
-  Bearer per request and keeps no database.
+- **What the server keeps:** client registrations (`oauth_clients.json`),
+  connections (`oauth_grants.json` — connection keys encrypted, no
+  refresh-token material) and the signing secret (`oauth_secret.key`). All
+  three are readable by the service account only (0600). Access tokens are
+  signed for exactly this server (`aud` = `https://mcp.dreamagent.cloud/mcp`)
+  and refused elsewhere.
 
 Privacy: [dreamagent.cloud/privacy](https://dreamagent.cloud/privacy) ·
 Terms: [dreamagent.cloud/terms](https://dreamagent.cloud/terms)
@@ -196,18 +210,37 @@ apt-get install -y chromium          # or chromium-browser / google-chrome
 Without it, every other tool works; the screenshot tool returns a clear
 "no headless chromium binary" error.
 
-Three modes of authentication, in priority order per request:
+Authentication — every `/mcp` request over HTTP must carry one of:
 
-1. `Authorization: Bearer da_...` header (OAuth clients / API clients)
-2. `?key=da_...` URL parameter (NoAuth custom connectors)
-3. `DREAMAGENT_EMAIL` / `DREAMAGENT_PASSWORD` env (personal self-host)
+1. `Authorization: Bearer <OAuth access token>` — what MCP clients get from
+   the sign-in flow (verified here, exchanged for the connection's API key)
+2. `Authorization: Bearer da_...` — a DreamAgent API key (API clients)
+3. `?key=da_...` URL parameter — only for connector settings that cannot send
+   headers; not advertised in the OAuth metadata
+4. nothing, when `DREAMAGENT_EMAIL` / `DREAMAGENT_PASSWORD` are set (a
+   personal self-host uses that one account)
 
-Layout: `server.py` (tools) · `oauth.py` (OAuth 2.1 provider: `/register`,
-`/authorize`, `/token`, `/.well-known/*`) · `dreamagent_client.py` (API
-client) · `auth.py` (login mode) · `plugin/` (Codex plugin package).
+Anything else gets `401` + `WWW-Authenticate` (`mcp_auth.py`), which is what
+starts the client's sign-in.
 
-OAuth client registrations persist in `oauth_clients.json`; extend trusted
-gateway callbacks via `TRUSTED_OAUTH_REDIRECTS`.
+Layout: `server.py` (tools) · `mcp_auth.py` (transport auth for `/mcp`) ·
+`oauth.py` (OAuth 2.1 provider: `/register`, `/authorize`, `/token`,
+`/.well-known/*`, tokens and connections) · `dreamagent_client.py` (API
+client) · `auth.py` (login mode) · `plugin/` (Codex plugin package) ·
+`tests/` (offline: a real server on localhost, a faked DreamAgent API).
+
+State lives next to the code: `oauth_clients.json` (registrations),
+`oauth_grants.json` (connections), `oauth_secret.key` (signing secret) — never
+commit them. Extend trusted gateway callbacks via `TRUSTED_OAUTH_REDIRECTS`;
+token lifetimes via `OAUTH_ACCESS_TOKEN_TTL`, `OAUTH_REFRESH_TOKEN_TTL`,
+`OAUTH_GRANT_MAX_LIFETIME`.
+
+Tests:
+
+```bash
+pip install pytest
+python -m pytest -q tests
+```
 
 ## Links
 

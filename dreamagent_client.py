@@ -40,6 +40,19 @@ def get_request_token() -> str | None:
     return _current_request_token.get()
 
 
+# Sessions this MCP server owns inside a project. New ones are labelled
+# "MCP" (any client — ChatGPT, Claude, …). "ChatGPT" is the label used before
+# 2026-11-28 and still counts as ours, so existing connections keep their
+# session history.
+MCP_SESSION_LABEL = "MCP"
+MCP_SESSION_LABELS = ("mcp", "chatgpt")
+
+
+def _is_mcp_session(session: dict) -> bool:
+    return (not session.get("archived")
+            and (session.get("label") or "").strip().lower() in MCP_SESSION_LABELS)
+
+
 # Project type name -> type_id (from project_types seed, verified in codebase)
 # NOTE: type_ids 1-6 are the legacy SERIAL seed; the 'agent' type was added
 # later and its id varies per environment — resolved by slug at creation time.
@@ -49,12 +62,16 @@ PROJECT_TYPES = {
     "discordbot": 3,
     "tradingbot": 4,
     "scheduler": 5,
-    "agent": None,  # resolved dynamically via the /project-types API
+    # Slug-keyed types (SERIAL ids, different per environment) — resolved
+    # dynamically via the /project-types API at creation time.
+    "agent": None,
+    "gitproject": None,
+    "mcpserver": None,   # admin-only while MCP_SERVER_TYPE_ENABLED gates it
 }
 
 
 class DreamAgentAPIError(Exception):
-    """Readable error surfaced to ChatGPT."""
+    """Readable error surfaced to the MCP client."""
 
     def __init__(self, message: str, status_code: int = 500):
         super().__init__(message)
@@ -101,9 +118,9 @@ class DreamAgentClient:
             if request_token:
                 # Hosted mode: the user's API key was rejected — no re-login possible.
                 raise DreamAgentAPIError(
-                    "DreamAgent rejected your API key (401). It may have been revoked — "
-                    "create a new key in dreamagent.cloud Settings → Connect to ChatGPT "
-                    "and update it in your ChatGPT connector settings.", 401)
+                    "DreamAgent rejected this credential (401) — it may have been "
+                    "revoked. Reconnect the app (OAuth) or create a new API key at "
+                    "dreamagent.cloud → Settings and update it in your MCP client.", 401)
             # Local mode: token expired/revoked — re-login once and retry.
             self.auth.invalidate()
             return self._request(method, path, json_body=json_body, params=params,
@@ -154,15 +171,20 @@ class DreamAgentClient:
     def create_project(self, name: str, project_type: str,
                        description: str | None = None, env_vars: dict | None = None,
                        bot_token_integration_id: int | None = None,
-                       global_integration_ids: list | None = None) -> dict:
+                       global_integration_ids: list | None = None,
+                       model: str | None = None) -> dict:
         """Create a project. Bot tokens are NEVER accepted as raw values via
         MCP — the user must save the token in Global Integrations first and
-        pass its id (bot_token_integration_id)."""
+        pass its id (bot_token_integration_id). model is the build/chat model
+        id (default GLM 5.3 Flash — "z-ai/glm-5.3-flash"); only send a
+        different id when the user explicitly requested that model."""
         slug = project_type.lower().replace("-", "").replace("_", "")
         type_id = PROJECT_TYPES.get(slug)
-        if slug == "agent":
-            # The agent type was seeded after the legacy SERIAL ids — resolve
-            # its id from the /project-types API instead of hardcoding.
+        if type_id is None and slug in PROJECT_TYPES:
+            # Slug-keyed type (agent / gitproject / mcpserver): ids are SERIAL
+            # and differ per environment — resolve by slug from the API. The
+            # API lists gated types (mcpserver) only to admins, so non-admins
+            # get a clear unavailable message.
             with httpx.Client(timeout=10) as _tc:
                 _tr = _tc.get(f"{self.base_url}/project-types",
                               headers={"Authorization":
@@ -172,15 +194,16 @@ class DreamAgentClient:
                 if isinstance(_types, dict):
                     _types = _types.get("project_types", _types.get("data", []))
                 for t in (_types if isinstance(_types, list) else []):
-                    if isinstance(t, dict) and t.get("type") == "agent":
+                    if isinstance(t, dict) and t.get("type") == slug:
                         type_id = t["id"]
                         break
             if type_id is None:
                 raise DreamAgentAPIError(
-                    "The 'agent' project type is not available on this server.", 503)
+                    f"The '{slug}' project type is not available for this account "
+                    f"on this server.", 503)
         elif type_id is None:
             raise DreamAgentAPIError(
-                f"Unknown project type '{project_type}'. Valid: {', '.join(sorted(k for k in PROJECT_TYPES if k != 'agent'))}.", 400)
+                f"Unknown project type '{project_type}'. Valid: {', '.join(sorted(k for k in PROJECT_TYPES if PROJECT_TYPES[k] is not None)) }, agent, gitproject, mcpserver.", 400)
 
         payload: dict = {"name": name[:30], "type_id": type_id}
         if description:
@@ -200,6 +223,10 @@ class DreamAgentClient:
             payload["environment_variables"] = [
                 {"key": k, "value": v, "docs_url": ""} for k, v in env_vars.items()
             ]
+        if model:
+            # Build/chat model id — default "z-ai/glm-5.3-flash"; a different
+            # id is only sent when the user explicitly requested that model.
+            payload["model"] = model
 
         resp = self._request("POST", "/projects", json_body=payload, timeout=60.0)
         if resp.status_code not in (200, 201):
@@ -290,13 +317,35 @@ class DreamAgentClient:
         return (resp.json().get("plan") or {}).get("slug", "free")
 
     def build_publish(self, project_id: int) -> dict:
-        """Trigger build & publish for a project (long-running; poll status)."""
-        resp = self._request(
-            "POST", f"/projects/{project_id}/editor/build-publish",
-            json_body={}, timeout=600.0)
+        """Trigger build & publish for a project.
+
+        The platform KEEPS BUILDING after the gateway cuts the connection at
+        300 s (verified 2026-11-30: the API's own log completes these calls
+        with 200 right after the client saw 504 — the worker was CPU-throttled
+        and builds simply took longer than the gateway allows). So a timeout
+        or a 504 here means "still building", not failure: this returns
+        {"status": "still_building"} and the caller must poll
+        get_project_status instead of retrying — a retry would start a
+        SECOND build on top of the running one.
+        """
+        token = get_request_token() or self.auth.get_token()
+        try:
+            resp = self._http.post(
+                f"{self.base_url}/projects/{project_id}/editor/build-publish",
+                headers={"Authorization": f"Bearer {token}"},
+                json={}, timeout=270.0)   # just under the gateway's 300 s cut
+        except httpx.TimeoutException:
+            return {"status": "still_building"}
+        if resp.status_code == 401 and get_request_token():
+            raise DreamAgentAPIError(
+                "DreamAgent rejected this credential (401) — it may have been "
+                "revoked. Reconnect the app (OAuth) or create a new API key at "
+                "dreamagent.cloud → Settings and update it in your MCP client.", 401)
+        if resp.status_code == 504:
+            return {"status": "still_building"}
         if resp.status_code != 200:
             raise self._friendly_error(resp, "Build & publish")
-        return resp.json()
+        return resp.json() or {"status": "ok"}
 
     def upload_file(self, project_id: int, filename: str, content: bytes) -> dict:
         """Upload a file to the project (goes to uploads/)."""
@@ -314,8 +363,7 @@ class DreamAgentClient:
     def submit_design_chat(self, project_id: int, message: str) -> dict:
         """Submit a chat message in design mode."""
         sessions = self.list_sessions(project_id)
-        ours = [s for s in sessions
-                if not s.get("archived") and (s.get("label") or "").strip().lower() == "chatgpt"]
+        ours = [s for s in sessions if _is_mcp_session(s)]
         if ours:
             session_key = ours[0]["session_key"]
         else:
@@ -403,7 +451,7 @@ class DreamAgentClient:
             raise self._friendly_error(resp, f"Listing sessions of project {project_id}")
         return resp.json()
 
-    def create_session(self, project_id: int, label: str = "ChatGPT") -> dict:
+    def create_session(self, project_id: int, label: str = MCP_SESSION_LABEL) -> dict:
         payload = {"label": label, "project_id": project_id}
         resp = self._request("POST", f"/projects/{project_id}/sessions", json_body=payload)
         if resp.status_code not in (200, 201):
@@ -411,27 +459,30 @@ class DreamAgentClient:
         return resp.json()
 
     def ensure_session(self, project_id: int) -> dict:
-        """Reuse the latest non-archived session, or create a 'ChatGPT' one."""
+        """Reuse the latest non-archived session, or create an 'MCP' one."""
         sessions = self.list_sessions(project_id)
         active = [s for s in sessions if not s.get("archived")]
         if active:
             return active[0]
-        return self.create_session(project_id, label="ChatGPT")
+        return self.create_session(project_id)
 
-    def ensure_chatgpt_session(self, project_id: int) -> dict:
+    def ensure_mcp_session(self, project_id: int) -> dict:
         """Reuse OUR OWN session for this project — never the user's dashboard
         session (which would hit the project lock → 423).
 
         Mirrors the platform's Telegram/Discord bot integrations: each client
-        manages its own labeled session. Finds the latest non-archived session
-        labeled 'ChatGPT', else creates one.
+        manages its own labeled session. Finds the latest non-archived MCP
+        session (label 'MCP', or 'ChatGPT' from before 2026-11-28), else
+        creates one.
         """
         sessions = self.list_sessions(project_id)
-        ours = [s for s in sessions
-                if not s.get("archived") and (s.get("label") or "").strip().lower() == "chatgpt"]
+        ours = [s for s in sessions if _is_mcp_session(s)]
         if ours:
             return ours[0]
-        return self.create_session(project_id, label="ChatGPT")
+        return self.create_session(project_id)
+
+    # The name this method had before 2026-11-28.
+    ensure_chatgpt_session = ensure_mcp_session
 
     def get_active_session(self, project_id: int) -> dict:
         """Get the session currently holding the project's chat lock."""
@@ -446,7 +497,7 @@ class DreamAgentClient:
         Preference order:
           1. the session currently holding the project lock (an edit is
              actively running there), matched by id via list_sessions
-          2. the latest non-archived 'ChatGPT'-labeled session (ours)
+          2. the latest non-archived MCP-labeled session (ours)
           3. the latest non-archived session of any label
         Returns (session_key or None, how_it_was_found).
         """
@@ -461,11 +512,10 @@ class DreamAgentClient:
                 if s.get("id") == active_id and not s.get("archived"):
                     return s.get("session_key"), "locked session (edit running)"
         non_archived = [s for s in sessions if not s.get("archived")]
-        ours = [s for s in non_archived
-                if (s.get("label") or "").strip().lower() == "chatgpt"]
+        ours = [s for s in non_archived if _is_mcp_session(s)]
         pool = ours or non_archived
         if pool:
-            how = "ChatGPT session" if ours else "latest session"
+            how = "MCP session" if ours else "latest session"
             return pool[0].get("session_key"), how
         return None, "none"
 

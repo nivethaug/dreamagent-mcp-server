@@ -2,7 +2,8 @@
 """
 DreamAgent MCP Server — standalone.
 
-Lets ChatGPT (or any MCP client) operate the user's DreamAgent account:
+Lets ChatGPT, Claude or any other MCP client operate the user's DreamAgent
+account:
 create projects (websites, Telegram/Discord bots, AI agents, automations), check their
 status, and edit them conversationally through DreamAgent's AI agent.
 
@@ -11,7 +12,7 @@ modified, and all server-side ownership checks apply unchanged.
 
 Run:
   stdio (local testing):        python server.py
-  HTTP (remote MCP / ChatGPT): python server.py --http --port 8800
+  HTTP (remote MCP — ChatGPT, Claude, …): python server.py --http --port 8800
 
 Config (env or .env):
   DREAMAGENT_API_URL    default https://api.dreamagent.cloud
@@ -32,27 +33,53 @@ try:
 except ImportError:
     pass
 
+import fastmcp
+import httpx
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers
 from mcp.types import ImageContent, TextContent, ToolAnnotations
+from starlette.middleware import Middleware
 
 from auth import AuthManager, AuthError
 from dreamagent_client import DreamAgentClient, DreamAgentAPIError, PROJECT_TYPES
-from dreamagent_client import set_request_token, get_request_token
+from dreamagent_client import (
+    set_request_token, get_request_token, MCP_SESSION_LABEL)
+from mcp_auth import McpTransportAuth
 import oauth as oauth_as
 
 # ---------------------------------------------------------------------------
 # MCP tool annotations (readOnlyHint / openWorldHint / destructiveHint).
-# Shared objects so all 12 tools expose consistent, explicit metadata.
+# Shared objects so all 24 tools expose consistent, explicit metadata.
 # ---------------------------------------------------------------------------
 _READ_ONLY = ToolAnnotations(
     readOnlyHint=True, openWorldHint=False, destructiveHint=False)
-_WRITES_PROJECT = ToolAnnotations(
-    readOnlyHint=False, openWorldHint=True, destructiveHint=False)
-_WRITES_LOCAL = ToolAnnotations(
-    readOnlyHint=False, openWorldHint=False, destructiveHint=False)
-_DESTRUCTIVE = ToolAnnotations(
+_WRITE_DESTRUCTIVE = ToolAnnotations(
     readOnlyHint=False, openWorldHint=False, destructiveHint=True)
+_WRITE_SAFE = ToolAnnotations(
+    readOnlyHint=False, openWorldHint=False, destructiveHint=False)
+# Reaches outside the account: pushes to GitHub and/or changes a public site.
+_WRITE_PUBLISH = ToolAnnotations(
+    readOnlyHint=False, openWorldHint=True, destructiveHint=True)
+# Adds something new and public, changes nothing that exists.
+_CREATE_PUBLIC = ToolAnnotations(
+    readOnlyHint=False, openWorldHint=True, destructiveHint=False)
+
+# AI media-generation add-ons (song/video/voice/image generation) are NOT
+# exposed through MCP: DreamAgent offers no direct MCP tool call that
+# generates media - those add-ons run inside the user's project only
+# (owner decision 2026-11-30). They are filtered out of the superpowers
+# listing; processing utilities (ffmpeg, transcription, PDF, image
+# processing, slideshow assembly) are not generation and stay listed.
+_MEDIA_GENERATION_KEYS = {
+    "song",           # Song Generation
+    "video-gen",      # Music Video Maker
+    "ai-video",       # AI Video Generation
+    "voiceover",      # TTS Voiceover
+    "voice-clone",    # Voice Clone
+    "image-gen",      # Image Generator
+    "lip-sync",       # Lip Sync
+}
 
 register_oauth = oauth_as.register_oauth_routes
 
@@ -63,66 +90,45 @@ logger = logging.getLogger("dreamagent.mcp")
 mcp = FastMCP(
     "DreamAgent",
     instructions=(
-        "Operate the user's DreamAgent account: build and deploy apps and bots "
-        "(websites, Telegram bots, Discord bots, AI agents) and edit them via "
-        "DreamAgent's AI agent.\n\n"
-        "HOW EDITS WORK — you only describe the CHANGE:\n"
-        "DreamAgent's AI automatically handles code, tests, rebuild, "
-        "redeployment, and commits. Edit messages should contain ONLY the "
-        "desired change — never 'run the build/tests and deploy', 'check the "
-        "logs', tech-stack guidance, or implementation steps.\n"
-        "GOOD: 'Replace the dashboard cards with a cleaner 2-column layout; "
-        "keep the existing color palette.'\n\n"
-        "ORCHESTRATION RULES:\n"
-        "1. PROJECT SELECTION — if the user names a project but the ID is "
-        "unknown: dreamagent_list_projects first, then act.\n"
-        "2. NEW PROJECT — confirm first: present the name, type, final "
-        "description, and which saved credential will be used (if several "
-        "telegram/discord credentials are saved, ask which one) and WAIT "
-        "for the user's explicit go-ahead — never create on the first "
-        "mention. Then create_project → get_project_status (poll until "
-        "ready/failed).\n"
-        "3. EXISTING PROJECT EDIT — confirm project → check no edit is "
-        "already running (get_edit_progress) → dreamagent_chat → monitor "
-        "until complete → only then report success.\n"
-        "4. ONE EDIT AT A TIME — never launch two AI modifications on the "
-        "same project concurrently; check progress and wait instead.\n"
-        "5. PERSISTENCE — completed edits are saved and committed "
-        "automatically; you may tell the user changes are saved.\n"
-        "6. DEPLOYMENT — rebuild/redeploy is automatic after successful "
-        "edits; report the project as updated only after completion.\n"
-        "7. CREDENTIALS — raw tokens are NEVER accepted in chat or as tool "
-        "inputs. Check dreamagent_list_global_integrations first and pass "
-        "saved-credential IDs (bot_token_integration_id for bot tokens, "
-        "global_integration_ids for other keys). If nothing is saved, direct "
-        "the user to dreamagent.cloud → Settings → Global Integrations — "
-        "never ask for pasted tokens. Global Integrations (user-level, "
-        "reusable) are distinct from project env vars (per-project).\n"
-        "8. ERRORS — if a tool reports no credits, an active edit, auth "
-        "failure, or a lock, explain that user-facing issue; never pretend "
-        "the operation completed.\n\n"
-        "TOOL SELECTION EXAMPLES (intent → tool):\n"
-        "- 'Show my DreamAgent projects' → list_projects\n"
-        "- 'Create a Telegram customer support bot' → create_project "
-        "(with saved-credential ID) → get_project_status until ready\n"
-        "- 'Is my project ready?' → get_project_status\n"
-        "- 'Add a /status command to Crypto Copilot' → list_projects (find "
-        "ID) → get_edit_progress (no active edit) → dreamagent_chat → "
-        "monitor until complete\n"
-        "- 'Is that edit finished?' → get_edit_progress (or "
-        "get_chat_status with the session key)\n"
-        "- 'Stop the current edit' → cancel_chat (explicit request only)\n"
-        "- 'Continue the previous development conversation' → "
-        "list_sessions → dreamagent_chat with that session key\n"
-        "- 'Start a separate development topic' → create_session\n"
-        "- 'The project is locked but nothing is running' → "
-        "release_project_lock, only after confirming the lock is stale\n"
+        "DreamAgent MCP server: create and manage projects (websites, "
+        "Telegram bots, Discord bots, AI agents) on the user's DreamAgent "
+        "account, edit project files, and apply changes to existing projects "
+        "through DreamAgent's AI agent.\n\n"
+        "Chat, build and create operations are asynchronous: they return "
+        "immediately and their state is available from the status tools "
+        "until it is terminal. Raw bot tokens are never accepted as inputs; "
+        "bots are created from credentials saved in DreamAgent.\n\n"
+        "Creating a project, changing or deleting files, committing, "
+        "redesigning and publishing require confirm=true. Chat edits, "
+        "session changes, releasing a lock and cancelling run as soon as "
+        "they are called."
     ),
 )
 
-# OAuth 2.1 authorization server routes (ChatGPT/Claude "Connect" flow):
+# OAuth 2.1 authorization server routes (the clients' "Connect" flow):
 # /register (DCR), /authorize, /token, and the /.well-known discovery docs.
 register_oauth(mcp)
+
+
+def _http_middleware() -> list:
+    """Transport auth for the MCP endpoint — hosted mode only.
+
+    Hosted mode: every request speaks for a DreamAgent account, so a request
+    without a valid credential gets 401 + WWW-Authenticate — the only thing
+    that makes an MCP client start its OAuth sign-in (mcp_auth.py). With env
+    credentials (a personal self-host) the operator's own account is used and
+    nothing is required.
+    """
+    if os.getenv("DREAMAGENT_EMAIL") and os.getenv("DREAMAGENT_PASSWORD"):
+        return []
+    return [Middleware(
+        McpTransportAuth,
+        path=fastmcp.settings.streamable_http_path,
+        resource_url=oauth_as.RESOURCE_URL,
+        metadata_url=oauth_as.RESOURCE_METADATA_URL,
+        exchange=oauth_as.exchange_access_token,
+        key_alive=oauth_as.key_is_alive,
+    )]
 
 
 # Health endpoint for MCP gateways/directories (Glama & co. probe GET /health).
@@ -161,9 +167,10 @@ def client() -> DreamAgentClient:
     """Return the shared client.
 
     Hosted mode (default): no DREAMAGENT_EMAIL/PASSWORD — every tool call
-    authenticates with the Bearer token from the incoming MCP request
-    (the user's DreamAgent API key, set by ChatGPT's connector settings).
-    Local mode: env credentials log in once and the token is cached.
+    authenticates with the Bearer token from the incoming MCP request: the
+    user's DreamAgent API key (mcp_auth.py has already turned an OAuth access
+    token into it). Local mode: env credentials log in once and the token is
+    cached.
     """
     global _client, _local_auth
     if _local_auth is None and _client is None:
@@ -186,16 +193,15 @@ def client() -> DreamAgentClient:
 def _bind_request_token() -> None:
     """Bind the incoming MCP request's credential (hosted mode).
 
-    Called at the top of every tool. Accepted credential sources:
-      1. Authorization: Bearer <da_...> header — OAuth clients (ChatGPT
-         Connect flow, Claude connectors). NOTE: fastmcp's get_http_headers()
-         STRIPS the Authorization header, so we read it from the raw
-         starlette request instead.
-      2. ?key=<da_...> URL query parameter — ChatGPT custom connectors with
-         "No authentication" don't send headers, so the key rides in the
-         server URL: https://mcp.dreamagent.cloud/mcp?key=da_...
-    If neither is present and no env credentials exist, tools raise a
-    friendly connect-your-account error on first API use.
+    Called at the top of every tool. Credential sources (both were already
+    checked by mcp_auth.py before the request got this far):
+      1. Authorization: Bearer <da_...> header — the user's DreamAgent API
+         key. An OAuth access token is exchanged for it by mcp_auth.py, so
+         this always sees the key. NOTE: fastmcp's get_http_headers() STRIPS
+         the Authorization header, so we read it from the raw starlette
+         request instead.
+      2. ?key=<da_...> URL query parameter — for connector settings that
+         cannot send headers.
     """
     token = None
     try:
@@ -213,22 +219,46 @@ def _bind_request_token() -> None:
     set_request_token(token)
 
 
-def _err(e: Exception) -> str:
-    # Hosted mode with no token at all: give the connect instructions.
+def _err(e: Exception) -> None:
+    """Surface a caught exception as a real MCP tool error (isError=true)."""
+    # No account bound to this request (a stdio / self-hosted run without
+    # credentials; over HTTP, mcp_auth.py answers such requests with 401
+    # before any tool runs). The wording is for any MCP client.
     if isinstance(e, AuthError) and not get_request_token() and _local_auth is None:
-        return (
-            "ERROR: No DreamAgent account connected. Add your DreamAgent API key "
-            "to the connector settings in ChatGPT (create one at dreamagent.cloud → "
-            "Settings → Connect to ChatGPT). Help: https://dreamagent.cloud/help"
+        raise ToolError(
+            "No DreamAgent account connected. Reconnect this app and sign in with "
+            "your DreamAgent account, or create an API key at dreamagent.cloud → "
+            "Settings and add it to this app's connector settings. "
+            "Help: https://dreamagent.cloud/help"
         )
-    return f"ERROR: {e}"
+    raise ToolError(str(e))
+
+
+def _unexpected(e: Exception, action: str) -> ToolError:
+    """A failure nobody planned for: log it with a reference the user can quote,
+    and say what happened and what to do, without leaking internals."""
+    import uuid
+    ref = uuid.uuid4().hex[:8]
+    logger.error("unexpected error [%s] in '%s'", ref, action, exc_info=e)
+    if isinstance(e, httpx.TimeoutException):
+        why = ("DreamAgent took too long to answer. The action may still have "
+               "gone through, so check the project before repeating a change")
+    elif isinstance(e, httpx.TransportError):
+        why = "DreamAgent could not be reached. Wait a minute and try again"
+    elif isinstance(e, (KeyError, TypeError, ValueError, AttributeError)):
+        why = ("DreamAgent sent an answer this server could not read. Check that "
+               "the ids and arguments are right, then try once more")
+    else:
+        why = "Something went wrong on the DreamAgent side. Try once more"
+    return ToolError(f"'{action}' did not complete: {why}. If it keeps happening, "
+                     f"contact DreamAgent support at https://dreamagent.cloud/help "
+                     f"with reference {ref}.")
 
 
 FREE_PLAN_MSG = (
-    "ERROR: This MCP action is a Pro feature. File editing and publishing "
-    "via MCP are available on paid plans — upgrade at "
-    "https://dreamagent.cloud/pricing (free users can still read files and "
-    "use the in-app code editor)."
+    "File changes and publishing over MCP need a paid DreamAgent plan; this "
+    "account is on the free plan. Reading files and project status work on "
+    "every plan. Plans: https://dreamagent.cloud/pricing"
 )
 
 
@@ -256,9 +286,7 @@ def dreamagent_list_projects(status: str | None = None) -> str:
     List the user's DreamAgent projects.
 
     Returns each project's name, ID, type, status, and live domain (when
-    available). Use when the user asks to see, find, select, or check their
-    projects — and ALWAYS before modifying a project when its ID is not
-    already known (resolve names to IDs here first).
+    available). Project names resolve to IDs here.
 
     Args:
         status: optional exact-match filter (e.g. 'ready', 'failed').
@@ -271,13 +299,26 @@ def dreamagent_list_projects(status: str | None = None) -> str:
         projects = client().list_projects(status)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List DreamAgent projects") from e
 
     if not projects:
         return "No projects found." if not status else f"No projects with status '{status}'."
 
-    type_names = {v: k for k, v in PROJECT_TYPES.items()}
+    type_names = {v: k for k, v in PROJECT_TYPES.items() if v is not None}
+    try:  # slug-keyed types (agent/gitproject/mcpserver): id differs per env
+        _tr = client()._request("GET", "/project-types", timeout=10.0)
+        if _tr.status_code == 200:
+            _types = _tr.json()
+            if isinstance(_types, dict):
+                _types = _types.get("project_types", _types.get("data", []))
+            for t in (_types if isinstance(_types, list) else []):
+                if isinstance(t, dict) and t.get("id") is not None:
+                    type_names.setdefault(t["id"], t.get("type"))
+    except Exception:
+        pass
     lines = []
     for p in projects:
         lines.append(
@@ -286,6 +327,39 @@ def dreamagent_list_projects(status: str | None = None) -> str:
             f"domain: {p.get('domain')}, created: {p.get('created_at')}"
         )
     return "\n".join(lines)
+
+
+@mcp.tool(title="Get MCP server connection details", annotations=_READ_ONLY)
+def dreamagent_get_mcp_connection(project_id: int) -> str:
+    """
+    READ — connection details for an MCP Server project: the endpoint URL,
+    the auth token, and the last request time. The token is the project's
+    only credential — share it only with clients the owner controls (Claude
+    Code: claude mcp add --transport http <name> <endpoint>
+    --header "Authorization: Bearer <token>"). Works only for the owner's
+    own MCP Server projects.
+    """
+    try:
+        _bind_request_token()
+        data = client()._request(
+            "GET", f"/projects/{project_id}/mcp/connect", timeout=30.0)
+        if data.status_code != 200:
+            raise client()._friendly_error(
+                data, f"Reading the MCP connection for project {project_id}")
+        d = data.json()
+        return (
+            f"endpoint: {d.get('endpoint')}\n"
+            f"token: {d.get('token')}\n"
+            f"last_request_at: {d.get('last_request_at') or 'no requests yet'}\n"
+            f"Keep the token private - rotate it from the project's "
+            f"Connect panel if it leaks."
+        )
+    except (AuthError, DreamAgentAPIError) as e:
+        return _err(e)
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Get MCP server connection details") from e
 
 
 # ---------------------------------------------------------------------------
@@ -297,23 +371,21 @@ def dreamagent_list_global_integrations() -> str:
     """
     List the user's saved credentials (Global Integrations).
 
-    ALWAYS call this before creating any bot project or asking the user
-    for a token/API key. Saved credentials are referenced BY ID when
-    creating projects: bot_token_integration_id for bot tokens,
-    global_integration_ids for other keys. Secret values are never
-    returned — only IDs and metadata (type, key name, verified, title).
-
-    If nothing suitable is saved: direct the user to dreamagent.cloud →
-    Settings → Global Integrations to add it (one-time, verified,
-    reusable). Never ask the user to paste tokens in chat.
+    Saved credentials are referenced by ID when creating projects:
+    bot_token_integration_id for bot tokens, global_integration_ids for
+    other keys. Secret values are never returned — only IDs and metadata
+    (type, key name, verified, title). New credentials are added at
+    dreamagent.cloud → Settings → Global Integrations.
 """
     try:
         _bind_request_token()
         items = client().list_global_integrations()
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List connected integrations") from e
 
     # Connected OAuth services (Nango) — agents can use these for
     # YouTube, GitHub, Discord, Notion, X, Google Sheets, Slack actions
@@ -377,7 +449,7 @@ def dreamagent_list_project_env(project_id: int) -> str:
     "what keys does my project have?".
 
     These are PROJECT-SPECIFIC variables — distinct from the user's
-    Global Integrations — API-key credentials and connected OAuth services (dreamagent_list_global_integrations).
+    Global Integrations (API-key credentials and connected OAuth services).
 
     Args:
         project_id: the project to inspect.
@@ -387,8 +459,10 @@ def dreamagent_list_project_env(project_id: int) -> str:
         data = client().list_project_env(project_id)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List project environment variables") from e
 
     variables = data.get("variables") or []
     if not variables:
@@ -413,23 +487,21 @@ def dreamagent_list_project_env(project_id: int) -> str:
 @mcp.tool(title="List available superpowers", annotations=_READ_ONLY)
 def dreamagent_list_superpowers() -> str:
     """
-    List DreamAgent Superpowers — the account's ready-made AI tools
-    (song/video/image generation, voiceover, lip sync, voice clone,
-    transcription, media processing, PDF tools) with their enabled
-    state and beta pricing. Read-only; no credits consumed.
-
-    Use when the user asks what AI tools/superpowers are available,
-    whether a specific tool is enabled, or what they can add to a
-    project. Tools shown as enabled can be used from ANY of the
-    user's projects through dreamagent_chat (just ask in the message).
+    List the account's processing add-ons (such as file conversion,
+    transcription and PDF utilities) with their enabled state. Read-only;
+    no usage consumed. Media-generation add-ons are not listed here.
     """
     try:
         _bind_request_token()
         tools = client().list_superpowers()
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List available superpowers") from e
+    tools = [t for t in tools
+             if str(t.get("key", "")).strip().lower() not in _MEDIA_GENERATION_KEYS]
     if not tools:
         return "No superpowers found."
     lines = []
@@ -457,8 +529,10 @@ def dreamagent_list_files(project_id: int) -> str:
         tree = client().list_files(project_id)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List project files") from e
 
     lines = []
     def walk(nodes, depth):
@@ -478,7 +552,7 @@ def dreamagent_list_files(project_id: int) -> str:
 def dreamagent_read_file(project_id: int, file_path: str) -> str:
     """
     Read a source file from a DreamAgent project. file_path is the
-    project-relative path (from dreamagent_list_files), e.g.
+    project-relative path, e.g.
     "src/pages/Home.tsx" or "telegram/main.py". Hidden files (.env) and
     binaries are not readable.
     """
@@ -487,8 +561,10 @@ def dreamagent_read_file(project_id: int, file_path: str) -> str:
         data = client().read_file(project_id, file_path)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Read a project file") from e
     if data.get("is_binary"):
         return f"'{file_path}' is a binary file ({data.get('size')} bytes) — content not shown."
     content = data.get("content") or ""
@@ -497,11 +573,11 @@ def dreamagent_read_file(project_id: int, file_path: str) -> str:
 
 def _commit_project(project_id: int, message: str) -> str:
     """Commit+push all pending changes of a project and record a system
-    entry in its 'ChatGPT' session history + version history (commit_log).
+    entry in its MCP session history + version history (commit_log).
     Never raises — returns a short status line instead."""
     try:
         c = client()
-        session = c.ensure_chatgpt_session(project_id)
+        session = c.ensure_mcp_session(project_id)
         session_id = int((session or {}).get("id"))
         r = c.commit_and_push(project_id, session_id, message[:80])
     except Exception as e:
@@ -555,63 +631,58 @@ def _apply_edits(content: str, edits) -> tuple:
     return content, notes
 
 
-@mcp.tool(title="Edit a project file (find & replace)", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Edit a project file (find & replace)", annotations=_WRITE_PUBLISH)
 def dreamagent_edit_file(project_id: int, file_path: str, edits: list,
                          confirm: bool = False, auto_commit: bool = True) -> str:
     """
-    WRITE ACTION — make SMALL targeted changes to an EXISTING file in a
-    DreamAgent project via exact search/replace. PREFERRED over
-    dreamagent_write_file for editing existing files: you send only the
-    changed fragments (never the whole file) — cheaper, immune to payload
-    size/safety blocks in the calling client, and cannot corrupt unchanged
-    code. Use dreamagent_write_file only to CREATE files or for full rewrites.
+    WRITE ACTION — make small targeted changes to an existing file in a
+    DreamAgent project via exact search/replace. Only the changed fragments
+    are sent; unchanged code is never touched. Requires a paid plan.
 
-    Read the file first (dreamagent_read_file) and copy each 'find' text
-    EXACTLY as it appears — whitespace and indentation must match. All edits
-    are validated BEFORE anything is saved; if any 'find' fails to match,
-    the file is left untouched and the error tells you which edit and why.
-
-    CONFIRM BEFORE CALLING — show the user the target file and each planned
-    find→replace change, then call only with confirm=true.
+    Each 'find' text must match the current file exactly, including
+    whitespace and indentation. All edits are validated before anything is
+    saved; if any 'find' fails to match, the file is left untouched and the
+    error says which edit and why.
 
     Args:
         project_id: project containing the file.
-        file_path: project-relative path of the EXISTING file to edit.
+        file_path: project-relative path of the existing file to edit.
         edits: list of edit objects:
             {"find": "<exact existing text>",
              "replace": "<new text>",
              "all": false}   # optional: replace every occurrence
         confirm: must be true to execute.
-        auto_commit: commit+push and record version history after saving
-            (default true; pass false to batch several edit_file calls and
-            finish with one dreamagent_commit_push).
+        auto_commit: commit, push and record version history after saving
+            (default true; false leaves the change uncommitted so several
+            edits can share one commit).
     """
     try:
         _bind_request_token()
         gate = _require_paid()
         if gate:
-            return gate
+            raise ToolError(gate)
         if not confirm:
             n = len(edits) if isinstance(edits, list) else 0
             return (f"CONFIRMATION REQUIRED — about to apply {n} edit(s) to "
                     f"'{file_path}' in project {project_id}. Show the user each "
                     "find→replace change, then call again with confirm=true.")
         if not isinstance(edits, list) or not edits:
-            return "ERROR: edits must be a non-empty list of {find, replace} objects."
+            raise ToolError("edits must be a non-empty list of {find, replace} objects.")
         c = client()
         data = c.read_file(project_id, file_path)
         if data.get("is_binary"):
-            return f"ERROR: '{file_path}' is a binary file — cannot edit."
+            raise ToolError(f"'{file_path}' is a binary file — cannot edit.")
         content = data.get("content") or ""
         new_content, notes = _apply_edits(content, edits)
         c.save_file(project_id, file_path, new_content)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
+    except ToolError:
+        raise
     except ValueError as e:
-        return f"ERROR: {e}"
+        raise ToolError(f"{e}")
     except Exception as e:
-        logger.exception("edit_file failed for project %s", project_id)
-        return f"ERROR: {type(e).__name__}: {e}. Please retry."
+        raise _unexpected(e, "Edit a project file") from e
     size_before = len(content.encode("utf-8"))
     size_after = len(new_content.encode("utf-8"))
     out = (f"Edited '{file_path}' in project {project_id} — {len(notes)} edit(s) "
@@ -626,41 +697,37 @@ def dreamagent_edit_file(project_id: int, file_path: str, edits: list,
     return out
 
 
-@mcp.tool(title="Write a project file", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Write a project file", annotations=_WRITE_PUBLISH)
 def dreamagent_write_file(project_id: int, file_path: str, content: str,
                           confirm: bool = False, auto_commit: bool = True) -> str:
     """
-    WRITE ACTION — overwrite or create one source file in a DreamAgent
-    project with the exact content given. For CHANGING an existing file,
-    prefer dreamagent_edit_file (small targeted find→replace edits — no
-    need to send the whole file). By default the write is
-    immediately committed and pushed to the project's GitHub repo and
-    recorded in its session history & version history (so the user can
-    restore/revert). Changes go live after the project is rebuilt
-    (dreamagent_build_publish).
+    WRITE ACTION — create or overwrite one source file in a DreamAgent
+    project with the exact content given. Suited to new files and full
+    rewrites. Requires a paid plan.
 
-    CONFIRM BEFORE CALLING — in ONE message show the user: the target
-    path and a summary of the change, then call only after they agree.
-    Never write on the first mention.
+    By default the write is committed, pushed to the project's GitHub repo
+    and recorded in its version history, so it can be restored. Changes go
+    live when the project is next built and published. With
+    auto_commit=false the change stays uncommitted so several writes can
+    share one commit.
 
-    MULTI-FILE EDITS: pass auto_commit=false on each write, then call
-    dreamagent_commit_push once at the end — one commit and one history
-    entry for the whole batch.
+    Enforced server-side: the path stays inside the project,
+    hidden/credential files (.env, .git, keys) are rejected, content is
+    scanned for malware/shell signatures, and size is capped at 2MB. A
+    rejected write returns the reason.
 
-    GUARDS (enforced server-side, the same as the in-app code editor):
-    path stays inside the project, hidden/credential files (.env, .git,
-    keys) are rejected, content is scanned for malware/shell signatures
-    and blocked, 2MB size cap. Failed scans return the reason.
-
-    The user can undo damage by editing in the DreamAgent editor or
-    restoring a previous version from version history — still, prefer
-    precise minimal diffs.
+    Args:
+        project_id: project containing the file.
+        file_path: project-relative path to create or overwrite.
+        content: the complete file content.
+        confirm: must be true to execute.
+        auto_commit: commit and push after saving (default true).
     """
     try:
         _bind_request_token()
         gate = _require_paid()
         if gate:
-            return gate
+            raise ToolError(gate)
         if not confirm:
             return (
                 f"CONFIRMATION REQUIRED — about to overwrite '{file_path}' in "
@@ -670,8 +737,10 @@ def dreamagent_write_file(project_id: int, file_path: str, content: str,
         result = client().save_file(project_id, file_path, content)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Write a project file") from e
     size = result.get('size', len(content))
     out = (f"Saved '{file_path}' in project {project_id} ({size} bytes). "
            "Changes are not live until the project is rebuilt — call "
@@ -697,12 +766,14 @@ def dreamagent_get_file_diff(project_id: int, file_path: str) -> str:
         d = client().get_file_diff(project_id, file_path)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Show file changes vs last commit") from e
     return f"Diff for '{d.get('path')}' vs last commit:\n{d.get('diff')}"
 
 
-@mcp.tool(title="Delete a project file", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Delete a project file", annotations=_WRITE_PUBLISH)
 def dreamagent_delete_file(project_id: int, file_path: str,
                            confirm: bool = False, auto_commit: bool = True) -> str:
     """
@@ -710,16 +781,13 @@ def dreamagent_delete_file(project_id: int, file_path: str,
     Hidden/credential files (.env, .git, keys) are rejected. By default the
     deletion is immediately committed and pushed (so it is recorded in
     session history & version history) — deleted files stay recoverable
-    via git history / version restore.
-
-    CONFIRM BEFORE CALLING — tell the user which file will be deleted and
-    call only with confirm=true after they agree.
+    via git history / version restore. confirm must be true to execute.
     """
     try:
         _bind_request_token()
         gate = _require_paid()
         if gate:
-            return gate
+            raise ToolError(gate)
         if not confirm:
             return (f"CONFIRMATION REQUIRED — about to DELETE '{file_path}' in "
                     f"project {project_id}. Call again with confirm=true after "
@@ -727,8 +795,10 @@ def dreamagent_delete_file(project_id: int, file_path: str,
         result = client().delete_file(project_id, file_path)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Delete a project file") from e
     out = (f"Deleted '{file_path}' from project {project_id}. Recoverable via "
            "git history. Rebuild to apply.")
     if auto_commit:
@@ -739,27 +809,20 @@ def dreamagent_delete_file(project_id: int, file_path: str,
     return out
 
 
-@mcp.tool(title="Commit and push project changes", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Commit and push project changes", annotations=_WRITE_PUBLISH)
 def dreamagent_commit_push(project_id: int, message: str = "",
                            confirm: bool = False) -> str:
     """
-    WRITE ACTION — commit ALL pending changes in a DreamAgent project and
+    WRITE ACTION — commit all pending changes in a DreamAgent project and
     push them to its private GitHub repo. The commit gets its own entry in
-    the project's session history and version history, so the user can
-    restore/revert to it in the DreamAgent dashboard.
-
-    Use it to (a) commit several MCP writes/deletes as ONE version — write
-    and delete with auto_commit=false first — or (b) retry a commit after a
-    failure. Chat-driven edits commit automatically; this tool is for
-    direct file changes made through MCP.
-
-    CONFIRM BEFORE CALLING — show the user what is pending (one
-    dreamagent_get_file_diff per touched file) and call only with
-    confirm=true after they agree.
+    the project's session and version history, so it can be restored in the
+    DreamAgent dashboard. Useful for grouping several uncommitted file
+    changes into one version, or for retrying a failed commit. Requires a
+    paid plan.
 
     Args:
         project_id: project to commit
-        message: short commit message, e.g. "Add pricing page hero section"
+        message: short commit message, e.g. "Update landing hero section"
             (default "MCP edit: project <id>")
         confirm: must be true to execute
     """
@@ -767,7 +830,7 @@ def dreamagent_commit_push(project_id: int, message: str = "",
         _bind_request_token()
         gate = _require_paid()
         if gate:
-            return gate
+            raise ToolError(gate)
         if not confirm:
             return (f"CONFIRMATION REQUIRED — about to commit & push ALL pending "
                     f"changes in project {project_id}. Show the user what changed "
@@ -776,8 +839,10 @@ def dreamagent_commit_push(project_id: int, message: str = "",
                                message or f"MCP edit: project {project_id}")
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Commit and push project changes") from e
     return f"Project {project_id}: {note}"
 
 
@@ -795,8 +860,10 @@ def dreamagent_list_commits(project_id: int, limit: int = 10) -> str:
         data = client().list_commits(project_id, limit=max(1, min(50, int(limit))))
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List project version history") from e
     commits = data.get("commits") or []
     if not commits:
         return f"Project {project_id} has no commits yet."
@@ -811,57 +878,69 @@ def dreamagent_list_commits(project_id: int, limit: int = 10) -> str:
             .format(project_id, "\n".join(lines), repo))
 
 
-@mcp.tool(title="Build and publish project", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Build and publish project", annotations=_WRITE_PUBLISH)
 def dreamagent_build_publish(project_id: int, confirm: bool = False) -> str:
     """
-    WRITE ACTION — build & publish a DreamAgent project: rebuilds the
-    app from the current source files and pushes the new version live.
-    Use after finishing file edits (dreamagent_write_file) so the user's
-    changes go live. Pro/paid accounts only.
+    WRITE ACTION — build & publish a DreamAgent project: rebuilds the app
+    from its current source files and replaces the live version. Requires a
+    paid plan; confirm must be true to execute.
 
-    CONFIRM BEFORE CALLING — tell the user the project will be rebuilt
-    and redeployed, and call only with confirm=true after they agree.
-
-    ASYNCHRONOUS: kick-off returns immediately; check
-    dreamagent_get_project_status until the project reports 'ready'.
+    ASYNCHRONOUS: returns immediately; the project's status becomes 'ready'
+    when the new version is live, or 'failed'.
     """
     try:
         _bind_request_token()
         gate = _require_paid()
         if gate:
-            return gate
+            raise ToolError(gate)
         if not confirm:
             return (
                 f"CONFIRMATION REQUIRED — build & publish project {project_id}? "
                 "The current files will be rebuilt and pushed live. Call again "
                 "with confirm=true after the user agrees.")
+        # Never stack a second build on a running one: each retry costs a full
+        # build on the worker (2026-11-30: retries after gateway timeouts ran
+        # four concurrent builds for one project on an already slow worker).
+        try:
+            busy = str((client().get_project_status(project_id) or {}).get("status", "")).lower()
+        except Exception:
+            busy = ""
+        if busy in ("creating", "building", "deploying", "publishing", "queued", "pending"):
+            return (
+                f"A build is already running for project {project_id} (status: {busy}). "
+                "Do NOT call this again — poll "
+                f"dreamagent_get_project_status(project_id={project_id}) until it "
+                "reports 'ready' or 'failed', then share the result.")
         result = client().build_publish(project_id)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Build and publish project") from e
+    if isinstance(result, dict) and result.get("status") == "still_building":
+        return (
+            f"Build & publish IS RUNNING for project {project_id} — it is taking "
+            "longer than the connection allows (the platform keeps building "
+            "server-side). Do NOT call this tool again; poll "
+            f"dreamagent_get_project_status(project_id={project_id}) until it "
+            "reports 'ready' or 'failed', then share the live URL.")
     return (
         f"Build & publish started for project {project_id}. Poll "
         f"dreamagent_get_project_status(project_id={project_id}) until it "
         "reports 'ready', then share the live URL.")
 
 
-@mcp.tool(title="Redesign UI from an image", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Redesign UI from an image", annotations=_WRITE_PUBLISH)
 def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str,
                            confirm: bool = False) -> str:
     """
     WRITE ACTION — redesign a website project's UI to match a design image.
     Website projects only.
 
-    The user provides an image (screenshot, mockup, AI-generated design)
-    and instructions. You generate the image (e.g. DALL-E), encode it as
-    base64, and send it here. DreamAgent's AI will read the image and
-    redesign the project's frontend to match.
-
-    CONFIRM BEFORE CALLING — show the user:
-    1. The project being redesigned
-    2. The design instructions
-    Then call only with confirm=true after they agree.
+    The image (a screenshot or mockup) is the design
+    spec; DreamAgent's AI reads it and redesigns the project's frontend
+    to match it. confirm must be true to execute.
 
     Args:
         project_id: the website project to redesign.
@@ -878,7 +957,7 @@ def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str
         _bind_request_token()
         gate = _require_paid()
         if gate:
-            return gate
+            raise ToolError(gate)
         if not confirm:
             return (
                 f"CONFIRMATION REQUIRED — redesign project {project_id} to match "
@@ -899,7 +978,7 @@ def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str
         if raw is None:
             logger.warning("design_mode p%s: base64 decode failed (%s); payload len=%d head=%.40s",
                            project_id, decode_err, len(payload), payload[:40])
-            return (f"ERROR: image_base64 failed to decode ({decode_err}; payload "
+            raise ToolError(f"image_base64 failed to decode ({decode_err}; payload "
                     f"length {len(payload)} — a much shorter length than the original "
                     "image suggests truncation; re-encode the file contents).")
         # format detection (accept anything image-like; reject text/paths)
@@ -920,10 +999,10 @@ def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str
         else:
             logger.warning("design_mode p%s: decoded payload is TEXT not image bytes (head=%.60s)",
                            project_id, raw[:60])
-            return ("ERROR: image_base64 decoded to TEXT, not image bytes — read the "
+            raise ToolError("image_base64 decoded to TEXT, not image bytes — read the "
                     "image file and base64-encode its actual contents (never a path).")
         if len(raw) > 10 * 1024 * 1024:
-            return "ERROR: image too large (>10 MB) — use a smaller design reference."
+            raise ToolError("image too large (>10 MB) — use a smaller design reference.")
         image_bytes = raw
         filename = f"design_ref_{project_id}.{ext}"
         c = client()
@@ -945,14 +1024,15 @@ def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str
             "Analyze the layout, colors, typography, spacing, and components in "
             "the image. Apply the design across ALL pages. Rebuild and publish "
             "when done.")
-        # resolve OUR 'ChatGPT' session → string session_key (the chat API
+        # resolve OUR MCP session → string session_key (the chat API
         # requires a string key; passing the raw project id fails validation)
         result = c.submit_design_chat(project_id, design_message)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
+    except ToolError:
+        raise
     except Exception as e:
-        logger.exception("design_mode failed for project %s", project_id)
-        return f"ERROR: {type(e).__name__}: {e}. Please retry."
+        raise _unexpected(e, "Redesign UI from an image") from e
     submitted = result.get("status") == "submitted"
     head = ("Design mode submitted for project "
             if submitted else
@@ -965,7 +1045,7 @@ def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str
             f"project_id={project_id}) until done, then check the live site.{tail}")
 
 
-@mcp.tool(title="Create a new project", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Create a new project", annotations=_CREATE_PUBLIC)
 def dreamagent_create_project(
     name: str,
     project_type: str,
@@ -973,140 +1053,48 @@ def dreamagent_create_project(
     env_vars: dict | None = None,
     bot_token_integration_id: int | None = None,
     global_integration_ids: list | None = None,
+    model: str = "z-ai/glm-5.3-flash",
     confirm: bool = False,
 ) -> str:
     """
-    WRITE ACTION — creates a new DreamAgent project (website, Telegram
-    bot, Discord bot, or AI agent). Use ONLY when the user clearly asks
-    to create/build a new project; not for questions about what to build.
+    WRITE ACTION — creates a new DreamAgent project (website, Telegram bot,
+    Discord bot, AI agent or MCP server) and publishes it on a public
+    subdomain. confirm must be true to execute.
 
-    CONFIRM BEFORE CALLING — never create on the first mention. In ONE
-    message, present and get the user's explicit go-ahead for:
-    1. The credential: run dreamagent_list_global_integrations first.
-       If several telegram/discord credentials are saved, list them
-       (id + title) and ask which to use. If exactly one is saved,
-       state which one you will use. Never pick silently.
-    2. The plan: name, type, and the final description exactly as you
-       will submit it (this is the Prompt Assistant's recommendation
-       summary). Call this tool only after the user confirms.
+    ASYNCHRONOUS: returns immediately; the project's status becomes 'ready'
+    or 'failed' (bots ~2-5 min, websites longer).
 
-    NOTE: this tool's schema includes a `confirm` parameter. If YOUR
-    client rejects a `confirm` field as "not allowed by the schema",
-    your cached tool list is STALE (the parameter exists server-side) —
-    tell the user to remove and re-add the DreamAgent connector, then
-    start a new chat.
+    CREDENTIALS: raw bot tokens are never accepted. Telegram and Discord
+    bots need bot_token_integration_id, the id of a credential saved in
+    dreamagent.cloud → Settings → Global Integrations. Other saved keys can
+    be imported with global_integration_ids. Values are stored as project
+    secrets and never returned.
 
-    CREATION IS ASYNCHRONOUS: after calling, check
-    dreamagent_get_project_status repeatedly until the project is
-    'ready' or 'failed' (bots ~2-5 min, websites longer).
-
-    CREDENTIALS: raw bot tokens are never accepted in chat or as inputs.
-    For Telegram/Discord bots you MUST pass bot_token_integration_id —
-    the ID of a saved credential from dreamagent_list_global_integrations.
-    If none is saved, direct the user to dreamagent.cloud → Settings →
-    Global Integrations. Other saved keys can be imported via
-    global_integration_ids. Credentials are stored as project secrets
-    and are never exposed back.
-
-    DESCRIPTION = the refined creation brief. Act as a Creative
-    Director / Product Manager, not an architect.
-
-    THREE.JS / WEBGL SIGNAL: if the site genuinely needs real 3D/WebGL
-    (3D scenes, games, product configurators, 3D visualization), the
-    description MUST contain the exact word "three.js" (e.g. "Includes
-    interactive 3D scenes built with three.js") — the platform installs
-    the 3D stack based on that word. Include it ONLY when genuinely
-    needed; regular websites must never include it. When included, also
-    mention the 3D usage in one clause of the description.
-
-    Create a concise but complete description of WHAT should be built:
-    - product vision and target audience
-    - user experience and core functionality
-    - design/tone direction
-    - important features and behavior
-    - final expected result
-
-    Do not include implementation details such as:
-    - technology stack
-    - architecture
-    - database/API implementation
-    - authentication implementation
-    - deployment
-    - CI/CD
-    - testing commands
-
-    Infer reasonable defaults when missing details are non-critical.
-    Ask for clarification only when missing information materially
-    affects the requested functionality, scope, credentials, or
-    expected result.
-
-    Prefer the following structure and constraints for each project
-    type, but do not override explicit user requirements:
-
-    Website:
-    - Project Vision
-    - Design Style
-    - Pages
-    - Hero Experience
-    - Core Features
-    - UI Components
-    - Mobile Experience
-    - Final Expectation
-    - Prefer up to 4 pages unless the user clearly requires more.
-
-    Telegram bot:
-    - Bot Purpose
-    - Commands
-    - User Flow
-    - Optional AI Features
-    - Integrations when required
-    - Final Expectations
-    - Prefer a compact command set; always include /start and /help
-      unless the user's explicit requirements conflict.
-
-    Discord bot:
-    - Bot Purpose
-    - Slash Commands
-    - Events
-    - Permissions
-    - Optional AI Features
-    - Final Expectations
-    - Prefer a compact command set; include /help where appropriate.
-
-    Agent (recurring/scheduled automation with OAuth actions):
-    - Purpose (what it monitors or automates)
-    - Data Sources (which connected OAuth services: YouTube, GitHub,
-      Discord, Notion, X, Google Sheets, Slack — or public APIs)
-    - Schedule (e.g., every 5 minutes / hourly / daily at 9am) and/or
-      Event Triggers (incoming webhook)
-    - Conditions (when to act — thresholds, keywords, state changes)
-    - Delivery Channels (Telegram, Discord, Slack, email — optional)
-    - Final Expectation
-    - Use concrete schedules; note that agents keep persistent state
-      between runs and can call any connected OAuth integration.
-    - Agents do NOT need a bot token unless they deliver via Telegram/
-      Discord (then a saved credential is required as for bots).
-
-    SUPERPOWERS: the account may have ready-made AI tools enabled
-    (song/video/image generation, voiceover, lip sync, voice clone,
-    transcription, media processing, PDF tools). If the requested
-    product clearly benefits from one (e.g. an AI song generator
-    website), reflect the FEATURE in the description — DreamAgent
-    wires the tool integration automatically at build time. Check
-    what is enabled with dreamagent_list_superpowers. Do NOT add
-    implementation details about how the tool is called.
+    DESCRIPTION: what should be built — purpose and audience, features and
+    behavior, design direction, expected result. Leave out implementation
+    details (stack, architecture, deployment). Useful content per type:
+    - website: design style, pages (up to 4 unless more are needed), core
+      features, mobile experience. Real 3D/WebGL is installed only when the
+      description contains the exact word "three.js".
+    - telegrambot: commands (with /start and /help), user flow, integrations.
+    - discordbot: slash commands, events, permissions.
+    - agent: data sources, a concrete schedule and/or webhook trigger,
+      conditions, delivery channels. A bot token is needed only to deliver
+      through Telegram or Discord.
+    - mcpserver: the tools wanted (available on some accounts).
 
     Args:
-        name: project name (max 30 chars; a public subdomain is auto-generated).
-        project_type: website / telegrambot / discordbot / agent.
-        bot_token_integration_id: REQUIRED for telegrambot & discordbot —
-            saved-credential ID (see dreamagent_list_global_integrations).
-        global_integration_ids: optional saved-key IDs to import as env vars.
-        description: the build request (what + for whom + features/tone).
+        name: project name (max 30 chars; a public subdomain is generated).
+        project_type: website / telegrambot / discordbot / agent / mcpserver.
+        bot_token_integration_id: required for telegrambot and discordbot.
+        global_integration_ids: optional saved-key ids to import as env vars.
+        description: the build request.
         env_vars: optional non-secret environment variables.
-        confirm: must be true to execute — OR simply call the tool a
-            SECOND time with the exact same arguments within 5 minutes
-            (repeat-call confirmation). Either path confirms.
+        model: AI model id. The default suits most projects; another id
+            (e.g. "z-ai/glm-5.3", "anthropic/claude-sonnet-5.5") is for when
+            the user asked for that model, since some use the account's own
+            model quota.
+        confirm: must be true to execute.
 """
     import hashlib
     import json as _json
@@ -1125,13 +1113,24 @@ def dreamagent_create_project(
         return hashlib.sha256((tok or "anon").encode()).hexdigest()[:24]
 
     global _PENDING_CREATES
+    # Repeat-call confirmation is DISABLED by default: a client that
+    # simply retries the call must not auto-confirm project creation.
+    # Set ALLOW_REPEAT_CALL_CONFIRM=1 to restore the legacy behaviour
+    # for clients whose cached schema predates the `confirm` parameter.
+    _repeat_confirm_enabled = os.getenv("ALLOW_REPEAT_CALL_CONFIRM") == "1"
     try:
         _bind_request_token()
         key = (_caller_key(), _req_fingerprint())
         now = _time.time()
         prior = _PENDING_CREATES.get(key, 0)
-        repeat_confirmed = (now - prior) <= 300 if prior else False
+        repeat_confirmed = _repeat_confirm_enabled and prior and (now - prior) <= 300
         if not confirm and not repeat_confirmed:
+            if not _repeat_confirm_enabled:
+                raise ToolError(
+                    f"confirm=true is required to create project '{name}' "
+                    f"({project_type}). Present the plan (name, type, "
+                    "description, model, credential choice) and call again with "
+                    "confirm=true after the user agrees.")
             _PENDING_CREATES[key] = now
             # prune stale entries (bounded memory)
             if len(_PENDING_CREATES) > 512:
@@ -1147,11 +1146,13 @@ def dreamagent_create_project(
         _PENDING_CREATES.pop(key, None)
         p = client().create_project(name, project_type, description,
                                     env_vars, bot_token_integration_id,
-                                    global_integration_ids)
+                                    global_integration_ids, model=model)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Create a new project") from e
 
     return (
         f"Project #{p.get('id')} \"{p.get('name')}\" ({project_type}) queued for creation. "
@@ -1167,16 +1168,10 @@ def dreamagent_create_project(
 @mcp.tool(title="Get project status", annotations=_READ_ONLY)
 def dreamagent_get_project_status(project_id: int) -> str:
     """
-    Check a project's creation/deployment state. Terminal states are
-    'ready' (built and live) and 'failed'; while a project is being
-    created it reports progressive phases such as 'creating',
-    'building', 'deploying', or 'ai_provisioning' — treat any
-    non-terminal status as still building. Use after
-    dreamagent_create_project (poll until ready or failed) and
-    whenever the user asks whether a project is ready or live.
-
-    NOTE: this reports the PROJECT's build/deploy state — NOT AI edit
-    progress. For edits use dreamagent_get_edit_progress.
+    Get a project's creation/deployment state. Terminal states are 'ready'
+    (built and live) and 'failed'; anything else ('creating', 'building',
+    'deploying', 'ai_provisioning', ...) means it is still in progress.
+    This is the build/deploy state, not the progress of an AI edit.
 
     Args:
         project_id: the project to check.
@@ -1186,8 +1181,10 @@ def dreamagent_get_project_status(project_id: int) -> str:
         s = client().get_project_status(project_id)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Get project status") from e
 
     status = s.get("status")
     if status == "ready":
@@ -1204,46 +1201,26 @@ def dreamagent_get_project_status(project_id: int) -> str:
 # Tool 4 — chat (edit/build via the AI agent)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Chat with the project agent", annotations=_WRITES_PROJECT)
+@mcp.tool(title="Chat with the project agent", annotations=_WRITE_PUBLISH)
 def dreamagent_chat(project_id: int, message: str,
                     session_key: str | None = None, new_session: bool = False) -> str:
     """
-    WRITE ACTION — builds, modifies, or fixes an EXISTING project with
-    a natural-language instruction. Use ONLY when the user clearly asks
-    for a change ("add X", "fix Y", "change the theme"). If the user is
-    only asking for advice, analysis, review, or suggestions ("what
-    could be improved?", "review my bot"), do NOT call this — answer
-    from the project's info instead; a review request is not an edit.
+    WRITE ACTION — builds, modifies, or fixes an EXISTING project from a
+    natural-language instruction. For requests to change something ("add X",
+    "fix Y", "change the theme"); questions, reviews and advice do not need
+    it. It runs as soon as it is called.
 
-    Describe ONLY the desired change — DreamAgent's AI automatically
-    handles code, tests, rebuild, and redeployment. Completed changes
-    are saved and committed automatically.
+    The message describes only the desired change: DreamAgent's AI handles
+    code, tests, rebuild and redeployment, and completed changes are
+    committed and go live automatically. Each edit consumes AI usage from
+    the account's plan.
 
-    ASYNCHRONOUS: returns immediately with the session_key; monitor
-    with dreamagent_get_edit_progress (or dreamagent_get_chat_status
-    with the returned session key) until a terminal state. Report
-    success only after run_status reaches 'completed'. Edits consume
-    the user's AI credits.
+    ASYNCHRONOUS: returns a session_key immediately; the run has succeeded
+    once run_status is 'completed'. One edit at a time per project.
 
-    ERRORS (actual returns): failures come back as text starting with
-    'ERROR:'. If the edit was rejected before starting, the text says
-    'the edit was NOT started' plus the reason — HTTP 402 insufficient
-    credits, 409 another edit already active, 423 session lock held by
+    Errors say why the edit was not started: 402 insufficient usage
+    allowance, 409 another edit is active, 423 the project is locked by
     another session, 404 wrong project id, 401 no account connected.
-    Treat the edit as failed/cancelled only when a status tool says so.
-
-    ONE EDIT AT A TIME: never start another modification on the same
-    project while one is running — check progress first and wait.
-
-    SUPERPOWERS: projects can use the account's enabled AI tools
-    (song/video/image generation, voiceover, lip sync, voice clone,
-    transcription, media processing, PDF tools). If the user asks to
-    add or use one ("add song generation", "generate an image feature"),
-    simply include that in the message — DreamAgent's agent knows the
-    enabled tools and wires the integration, UI and job handling
-    automatically. Check the catalog with dreamagent_list_superpowers;
-    if a tool is disabled, direct the user to dreamagent.cloud ->
-    Superpowers to enable it first.
 
     Args:
         project_id: the project to modify.
@@ -1258,20 +1235,22 @@ def dreamagent_chat(project_id: int, message: str,
         if session_key:
             pass  # continue the requested session (ownership checked server-side)
         elif new_session:
-            session = c.create_session(project_id, label="ChatGPT")
+            session = c.create_session(project_id)
             session_key = session["session_key"]
         else:
-            session = c.ensure_chatgpt_session(project_id)
+            session = c.ensure_mcp_session(project_id)
             session_key = session["session_key"]
 
         early_error = c.submit_chat(session_key, message)
         if early_error:
-            return (f"ERROR: the edit was NOT started: {early_error}\n"
-                    f"(session_key={session_key})")
+            raise ToolError(f"the edit was NOT started: {early_error}\n"
+                            f"(session_key={session_key})")
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Chat with the project agent") from e
 
     return (
         f"Edit submitted to project {project_id} (session_key={session_key}). "
@@ -1288,13 +1267,9 @@ def dreamagent_chat(project_id: int, message: str,
 @mcp.tool(title="List project chat sessions", annotations=_READ_ONLY)
 def dreamagent_list_sessions(project_id: int) -> str:
     """
-    List a project's development sessions (conversation threads).
-    Returns each session's identifier (session key) and context so you
-    can select, continue, or monitor a specific development session —
-    pass the session key to dreamagent_chat to continue that thread or
-    to dreamagent_get_chat_status to monitor it. The session key is a
-    reference used to address a session; it is not an authentication
-    credential or a secret.
+    List a project's development sessions (conversation threads) with each
+    session's key and label. The session key addresses a session; it is not
+    an authentication credential or a secret.
 
     Args:
         project_id: the project.
@@ -1304,8 +1279,10 @@ def dreamagent_list_sessions(project_id: int) -> str:
         sessions = client().list_sessions(project_id)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "List project chat sessions") from e
 
     if not sessions:
         return f"No sessions yet on project {project_id}. dreamagent_chat will create one."
@@ -1319,8 +1296,8 @@ def dreamagent_list_sessions(project_id: int) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool(title="Create a chat session", annotations=_WRITES_LOCAL)
-def dreamagent_create_session(project_id: int, label: str = "ChatGPT") -> str:
+@mcp.tool(title="Create a chat session", annotations=_WRITE_SAFE)
+def dreamagent_create_session(project_id: int, label: str = MCP_SESSION_LABEL) -> str:
     """
     Create a new development session for a project — a separate
     conversation with its own context. Use when the user wants to start
@@ -1336,25 +1313,22 @@ def dreamagent_create_session(project_id: int, label: str = "ChatGPT") -> str:
         s = client().create_session(project_id, label=label[:60])
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Create a chat session") from e
     return (f"Session #{s.get('id')} \"{label}\" created — "
             f"session_key={s.get('session_key')}. Pass it to dreamagent_chat "
             f"to use this thread.")
 
 
-@mcp.tool(title="Release the project lock", annotations=_WRITES_LOCAL)
+@mcp.tool(title="Release the project lock", annotations=_WRITE_DESTRUCTIVE)
 def dreamagent_release_project_lock(project_id: int) -> str:
     """
-    RECOVERY-ONLY — releases a project's editing lock when a stale or
-    abandoned session blocks new modifications. NOT a normal editing
-    step, and NEVER a way to bypass an actively running edit.
-
-    The lock state is not machine-readable from here: to judge staleness,
-    check dreamagent_get_edit_progress — if no edit is active but
-    dreamagent_chat still fails with a lock error, the lock is stale.
-    Confirm with the user before releasing if they may have the project
-    open elsewhere.
+    RECOVERY ONLY — releases a project's editing lock when a stale or
+    abandoned session blocks new modifications. Not part of normal editing
+    and not a way around an edit that is running. The user may have the
+    project open elsewhere, so it is for when they agree to release it.
 
     Args:
         project_id: the project to unlock.
@@ -1364,8 +1338,10 @@ def dreamagent_release_project_lock(project_id: int) -> str:
         r = client().release_project_lock(project_id)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Release the project lock") from e
     return f"Lock released for project {project_id}: {r}"
 
 
@@ -1376,25 +1352,19 @@ def dreamagent_release_project_lock(project_id: int) -> str:
 @mcp.tool(title="Get chat status", annotations=_READ_ONLY)
 def dreamagent_get_chat_status(session_key: str, after: int = 0) -> str:
     """
-    Check the progress and final status of a specific AI development
-    session using its session key. Use this to monitor an asynchronous
-    edit until it completes, fails, or is cancelled — keep checking
-    until a terminal state. The session key comes from dreamagent_chat
-    or dreamagent_list_sessions and is an identifier, not a secret.
+    Get the progress and final status of one AI development session by its
+    session key (an identifier, not a secret).
 
-    Returns (actual fields): 'active=', 'run_status=', 'next_after='
-    (cursor for the next check), optional 'new_output:' (text produced
-    since the last check), then either "Still working — poll again" or
-    a terminal 'done=true' line: finished (with the final output tail),
-    'the edit was NOT started: <reason>' (rejected early, e.g. HTTP 402
-    insufficient credits), or 'stream error' (the connection to the run
-    broke — the server-side run may still have finished; verify with
-    dreamagent_get_edit_progress).
+    Returns 'active=', 'run_status=', 'next_after=' (cursor for the next
+    check), optional 'new_output:' (text since the last check), then either
+    "Still working" or a terminal 'done=true' line: finished (with the final
+    output tail), 'the edit was NOT started: <reason>', or 'stream error'
+    (the connection broke; the run may still have finished).
     run_status values: queued | running | cancel_requested | completed |
     failed | cancelled | interrupted | unknown.
 
     Args:
-        session_key: the session key returned by dreamagent_chat.
+        session_key: the session key of the edit.
         after: cursor from the previous check (0 on the first check).
 """
     try:
@@ -1406,8 +1376,10 @@ def dreamagent_get_chat_status(session_key: str, after: int = 0) -> str:
         local = c.local_chat_result(session_key)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Get chat status") from e
 
     active = bool(status.get("active")) or bool(chunks.get("active"))
     new_text = "".join(chunks.get("chunks") or [])
@@ -1466,27 +1438,18 @@ def dreamagent_get_chat_status(session_key: str, after: int = 0) -> str:
 @mcp.tool(title="Get edit progress", annotations=_READ_ONLY)
 def dreamagent_get_edit_progress(project_id: int) -> str:
     """
-    Check the latest AI edit progress for a project using its project
-    identifier — no session key needed: the project id retrieves the
-    session holding the latest edit. Use when the user asks whether
-    their edit is finished, when the session key isn't available
-    (e.g. a new conversation), and BEFORE starting any new edit.
+    Get the latest AI edit progress of a project by project id, without a
+    session key. Useful when the key is not at hand or to see whether an
+    edit is already running.
 
-    Returns (actual fields): 'session_key=' (the identifier of the
-    session this progress comes from), 'edit_active=', 'run_status=',
-    'chunks=' (output size so far), optional 'recent_output (tail):',
-    and a terminal 'result:' line: finished (with the final output
-    tail), 'the edit was NOT started: <reason>' (rejected early,
-    e.g. HTTP 402 insufficient credits), 'stream error', or 'no run is
-    currently active'.
+    Returns 'session_key=', 'edit_active=', 'run_status=', 'chunks=' (output
+    size so far), optional 'recent_output (tail):', and a terminal
+    'result:' line: finished (with the final output tail), 'the edit was NOT
+    started: <reason>', 'stream error', or 'no run is currently active'.
     run_status values: queued | running | cancel_requested | completed |
     failed | cancelled | interrupted | unknown.
 
-    Distinct from dreamagent_get_project_status: project status =
-    creation/deployment state (creating/ready/failed); edit progress =
-    current AI modification state; chat status (dreamagent_get_chat_status)
-    monitors one specific session by its session key. If edit_active is
-    true, do NOT launch another edit for the same project.
+    This is the AI edit state; creation and deployment have their own status.
 
     Args:
         project_id: the project being edited.
@@ -1503,8 +1466,10 @@ def dreamagent_get_edit_progress(project_id: int) -> str:
         local = c.local_chat_result(session_key)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Get edit progress") from e
 
     active = bool(status.get("active")) or bool(chunks.get("active"))
     run_status = chunks.get("status") or status.get("status")
@@ -1545,18 +1510,15 @@ def dreamagent_get_edit_progress(project_id: int) -> str:
 # Tool 6 — cancel chat (safety valve)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Cancel the running chat", annotations=_DESTRUCTIVE)
+@mcp.tool(title="Cancel the running chat", annotations=_WRITE_DESTRUCTIVE)
 def dreamagent_cancel_chat(session_key: str) -> str:
     """
-    DESTRUCTIVE — stops an AI edit that is currently running. Use ONLY
-    when the user explicitly asks to stop/cancel the active edit.
-    After cancellation, do NOT claim the requested change was
-    completed — report that it was stopped.
+    DESTRUCTIVE — stops an AI edit that is currently running. For when the
+    user asks to stop or cancel it; the requested change is then not
+    completed. Runs as soon as it is called.
 
-    Returns 'Cancellation requested: <backend message>' — e.g. 'Query
-    cancelled', 'Cancellation requested' (durable run), or 'No active
-    query found'. Afterwards poll dreamagent_get_chat_status /
-    dreamagent_get_edit_progress until run_status reports 'cancelled'.
+    Returns 'Cancellation requested: <backend message>'. The run_status
+    becomes 'cancelled' once it has stopped.
 
     Args:
         session_key: the session key of the running edit.
@@ -1566,8 +1528,10 @@ def dreamagent_cancel_chat(session_key: str) -> str:
         r = client().cancel_chat(session_key)
     except (AuthError, DreamAgentAPIError) as e:
         return _err(e)
-    except Exception:
-        return "ERROR: internal error. Please retry — if it persists, check dreamagent.cloud status."
+    except ToolError:
+        raise
+    except Exception as e:
+        raise _unexpected(e, "Cancel the running chat") from e
     return f"Cancellation requested: {r.get('message', 'ok')}"
 
 
@@ -1739,7 +1703,7 @@ def dreamagent_screenshot_website(url: str, width: int = 1280, height: int = 800
     try:
         host, ips = _public_http_url_or_raise(url.strip())
     except ValueError as e:
-        return f"ERROR: {e}"
+        raise ToolError(f"{e}")
 
     width = max(320, min(1920, int(width)))
     height = max(240, min(2160, int(height)))
@@ -1766,11 +1730,11 @@ def dreamagent_screenshot_website(url: str, width: int = 1280, height: int = 800
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=45)
     except Exception:
-        return "ERROR: screenshot timed out (45 s) — the page may be too heavy; retry once."
+        raise ToolError("screenshot timed out (45 s) — the page may be too heavy; retry once.")
     try:
         if not os.path.isfile(out) or os.path.getsize(out) == 0:
             detail = (proc.stderr or proc.stdout or b"").decode("utf-8", "replace")[-250:]
-            return f"ERROR: browser produced no image. {detail}"
+            raise ToolError(f"browser produced no image. {detail}")
         data = open(out, "rb").read()
     finally:
         try:
@@ -1778,7 +1742,7 @@ def dreamagent_screenshot_website(url: str, width: int = 1280, height: int = 800
         except OSError:
             pass
     if len(data) > 15 * 1024 * 1024:
-        return "ERROR: screenshot too large (>15 MB) — reduce the viewport."
+        raise ToolError("screenshot too large (>15 MB) — reduce the viewport.")
 
     os.makedirs(SCREENSHOT_DIR, exist_ok=True)
     name = f"{uuid.uuid4().hex}.png"
@@ -1789,8 +1753,7 @@ def dreamagent_screenshot_website(url: str, width: int = 1280, height: int = 800
 
     public_url = f"{SCREENSHOT_PUBLIC_BASE}/screenshots/{name}"
     text = (f"Screenshot saved ({width}x{height}, {len(data)} bytes).\n"
-            f"URL: {public_url}\n"
-            f"File: {os.path.join(SCREENSHOT_DIR, name)}")
+            f"URL: {public_url}")
     if sweep_note:
         text += "\n" + sweep_note.strip()
 
@@ -1845,11 +1808,12 @@ def main() -> int:
             print(f"ERROR: {e}", file=sys.stderr)
             return 2
     else:
-        logger.info("Hosted mode: authenticating per-request from the "
-                    "Authorization header (DreamAgent API keys)")
+        logger.info("Hosted mode: each request must carry a credential "
+                    "(OAuth access token or DreamAgent API key)")
 
     if args.http:
-        mcp.run(transport="http", host=args.host, port=args.port)
+        mcp.run(transport="http", host=args.host, port=args.port,
+                middleware=_http_middleware())
     else:
         mcp.run()  # stdio
     return 0
