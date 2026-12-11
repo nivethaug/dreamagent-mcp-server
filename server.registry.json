@@ -3,7 +3,7 @@
   "name": "io.github.nivethaug/dreamagent",
   "title": "DreamAgent",
   "description": "Build and deploy websites, Telegram and Discord bots, and AI agents from chat via the DreamAgent platform.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "websiteUrl": "https://dreamagent.cloud",
   "repository": {
     "id": "1334364401",

@@ -6,3 +6,4 @@ oauth_clients.json
 oauth_grants.json
 oauth_secret.key
 oauth_clients.json.bak*
+*.zip

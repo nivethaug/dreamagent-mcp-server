@@ -677,12 +677,16 @@ async def discovery_protected_resource(request: Request) -> JSONResponse:
     })
 
 
+# Loopback redirect hosts (RFC 8252 §7.3: localhost, IPv4 and IPv6 loopback).
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
 def _valid_redirect_uri(u) -> bool:
     """Strict redirect-URI validator (registration AND authorize/token).
 
     Accepts https on an ALLOWED host (exact or subdomain, port None/443,
     no userinfo, no backslash, no fragment), or plain http on loopback
-    (localhost / 127.0.0.1 exactly, no userinfo). Everything else —
+    (localhost / 127.0.0.1 / [::1] exactly, no userinfo). Everything else —
     userinfo tricks (`...claude.ai:x@evil.example`), fragment/query
     suffixes, backslashes, `localhost.evil.example` — is rejected.
     """
@@ -704,7 +708,7 @@ def _valid_redirect_uri(u) -> bool:
     if parts.scheme == "https":
         return port in (None, 443) and _host_allowed(hostname)
     if parts.scheme == "http":
-        return hostname in ("localhost", "127.0.0.1")
+        return hostname in _LOOPBACK_HOSTS
     return False
 
 
@@ -725,7 +729,7 @@ def _redirect_allowed(registered: str, presented: str) -> bool:
         r, p = urlsplit(registered), urlsplit(presented)
     except Exception:
         return False
-    if r.scheme.startswith("http") and r.hostname in ("localhost", "127.0.0.1"):
+    if r.scheme.startswith("http") and r.hostname in _LOOPBACK_HOSTS:
         return (r.scheme == p.scheme and r.hostname == p.hostname
                 and r.path == p.path and r.query == p.query)
     return False

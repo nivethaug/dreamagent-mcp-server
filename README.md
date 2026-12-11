@@ -80,6 +80,15 @@ Google).
    authentication* — the key rides in the URL), save
 4. Ask: *"Show my DreamAgent projects"*
 
+## Connect — Claude Code
+
+```
+/plugin marketplace add nivethaug/dreamagent-mcp-server
+/plugin install dreamagent@dreamagent
+```
+
+Sign in with your DreamAgent account when prompted.
+
 ## Connect — Claude
 
 Claude → **Settings → Connectors → Add custom connector**:
@@ -168,13 +177,6 @@ plan limits and AI-credit billing apply exactly as in the dashboard.
 Privacy: [dreamagent.cloud/privacy](https://dreamagent.cloud/privacy) ·
 Terms: [dreamagent.cloud/terms](https://dreamagent.cloud/terms)
 
-## Screenshots
-
-<!-- TODO: add demo GIF (chat creating a bot) + screenshot of connector setup -->
-
-```
-Coming soon — a GIF of "Create a Telegram bot" end-to-end from ChatGPT.
-```
 
 ## Self-hosting / development
 
