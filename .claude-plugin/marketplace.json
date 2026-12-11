@@ -1,0 +1,24 @@
+{
+  "name": "dreamagent",
+  "owner": {
+    "name": "DreamAgent",
+    "url": "https://dreamagent.cloud"
+  },
+  "metadata": {
+    "description": "DreamAgent plugins for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "dreamagent",
+      "source": "./plugin",
+      "description": "Build, edit, debug and deploy apps, Telegram bots, Discord bots and schedulers on DreamAgent - directly from chat.",
+      "version": "1.1.0",
+      "author": { "name": "DreamAgent", "url": "https://dreamagent.cloud" },
+      "homepage": "https://dreamagent.cloud",
+      "repository": "https://github.com/nivethaug/dreamagent-mcp-server",
+      "license": "MIT",
+      "category": "productivity",
+      "keywords": ["dreamagent", "mcp", "app-builder", "telegram-bot", "discord-bot", "deployment"]
+    }
+  ]
+}

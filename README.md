@@ -80,6 +80,15 @@ Google).
    authentication* — the key rides in the URL), save
 4. Ask: *"Show my DreamAgent projects"*
 
+## Connect — Claude Code
+
+```
+/plugin marketplace add nivethaug/dreamagent-mcp-server
+/plugin install dreamagent@dreamagent
+```
+
+Sign in with your DreamAgent account when prompted.
+
 ## Connect — Claude
 
 Claude → **Settings → Connectors → Add custom connector**:
