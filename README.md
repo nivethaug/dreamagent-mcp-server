@@ -177,13 +177,6 @@ plan limits and AI-credit billing apply exactly as in the dashboard.
 Privacy: [dreamagent.cloud/privacy](https://dreamagent.cloud/privacy) ·
 Terms: [dreamagent.cloud/terms](https://dreamagent.cloud/terms)
 
-## Screenshots
-
-<!-- TODO: add demo GIF (chat creating a bot) + screenshot of connector setup -->
-
-```
-Coming soon — a GIF of "Create a Telegram bot" end-to-end from ChatGPT.
-```
 
 ## Self-hosting / development
 
