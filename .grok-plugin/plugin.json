@@ -1,0 +1,19 @@
+{
+  "name": "dreamagent",
+  "version": "1.1.0",
+  "description": "DreamAgent app-builder integration for Grok: create and deploy websites, Telegram/Discord bots and AI agents from chat, then keep editing them conversationally.",
+  "author": {
+    "name": "DreamAgent",
+    "url": "https://dreamagent.cloud"
+  },
+  "repository": "https://github.com/nivethaug/dreamagent-mcp-server",
+  "license": "MIT",
+  "keywords": [
+    "dreamagent",
+    "app-builder",
+    "deploy",
+    "telegram-bot",
+    "discord-bot",
+    "website-builder"
+  ]
+}
