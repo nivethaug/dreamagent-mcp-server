@@ -1,0 +1,21 @@
+{
+  "name": "dreamagent",
+  "version": "1.1.0",
+  "description": "DreamAgent app-builder integration: create and deploy websites, Telegram/Discord bots and AI agents from chat, then keep editing them conversationally via the hosted DreamAgent MCP server.",
+  "author": {
+    "name": "DreamAgent",
+    "url": "https://dreamagent.cloud"
+  },
+  "repository": "https://github.com/nivethaug/dreamagent-mcp-server",
+  "homepage": "https://dreamagent.cloud",
+  "license": "MIT",
+  "keywords": [
+    "dreamagent",
+    "app-builder",
+    "deploy",
+    "telegram-bot",
+    "discord-bot",
+    "website-builder"
+  ],
+  "mcpServers": "./mcp.json"
+}
