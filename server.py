@@ -65,6 +65,11 @@ _WRITE_PUBLISH = ToolAnnotations(
 _CREATE_PUBLIC = ToolAnnotations(
     readOnlyHint=False, openWorldHint=True, destructiveHint=False)
 
+
+def _titled(hints: ToolAnnotations, title: str) -> ToolAnnotations:
+    """The directory reads the display name from annotations.title."""
+    return hints.model_copy(update={"title": title})
+
 # AI media-generation add-ons (song/video/voice/image generation) are NOT
 # exposed through MCP: DreamAgent offers no direct MCP tool call that
 # generates media - those add-ons run inside the user's project only
@@ -79,6 +84,12 @@ _MEDIA_GENERATION_KEYS = {
     "voice-clone",    # Voice Clone
     "image-gen",      # Image Generator
     "lip-sync",       # Lip Sync
+    # Video and image utilities, also kept off the MCP surface for now
+    # (owner decision 2026-12-16). They still work on the website.
+    "ffmpeg",         # FFmpeg
+    "remotion",       # Slideshow Maker
+    "sharp",          # Sharp (image processing)
+    "video-utils",    # Video Merge & Shorts
 }
 
 register_oauth = oauth_as.register_oauth_routes
@@ -280,7 +291,7 @@ def _require_paid() -> str | None:
 # Tool 1 — list projects
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="List DreamAgent projects", annotations=_READ_ONLY)
+@mcp.tool(title="List DreamAgent projects", annotations=_titled(_READ_ONLY, "List DreamAgent projects"))
 def dreamagent_list_projects(status: str | None = None) -> str:
     """
     List the user's DreamAgent projects.
@@ -329,12 +340,12 @@ def dreamagent_list_projects(status: str | None = None) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool(title="Get MCP server connection details", annotations=_READ_ONLY)
+@mcp.tool(title="Get MCP server connection details", annotations=_titled(_READ_ONLY, "Get MCP server connection details"))
 def dreamagent_get_mcp_connection(project_id: int) -> str:
     """
     READ — connection details for an MCP Server project: the endpoint URL,
     the auth token, and the last request time. The token is the project's
-    only credential — share it only with clients the owner controls (Claude
+    only credential; anyone holding it can use the server. (Claude
     Code: claude mcp add --transport http <name> <endpoint>
     --header "Authorization: Bearer <token>"). Works only for the owner's
     own MCP Server projects.
@@ -366,7 +377,7 @@ def dreamagent_get_mcp_connection(project_id: int) -> str:
 # Tool 2 — create project
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="List connected integrations", annotations=_READ_ONLY)
+@mcp.tool(title="List connected integrations", annotations=_titled(_READ_ONLY, "List connected integrations"))
 def dreamagent_list_global_integrations() -> str:
     """
     List the user's saved credentials (Global Integrations).
@@ -438,7 +449,7 @@ def dreamagent_list_global_integrations() -> str:
               "the user to paste tokens." + oauth_note)
 
 
-@mcp.tool(title="List project environment variables", annotations=_READ_ONLY)
+@mcp.tool(title="List project environment variables", annotations=_titled(_READ_ONLY, "List project environment variables"))
 def dreamagent_list_project_env(project_id: int) -> str:
     """
     List a project's environment variables with their details.
@@ -484,12 +495,12 @@ def dreamagent_list_project_env(project_id: int) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool(title="List available superpowers", annotations=_READ_ONLY)
+@mcp.tool(title="List available superpowers", annotations=_titled(_READ_ONLY, "List available superpowers"))
 def dreamagent_list_superpowers() -> str:
     """
-    List the account's processing add-ons (such as file conversion,
-    transcription and PDF utilities) with their enabled state. Read-only;
-    no usage consumed. Media-generation add-ons are not listed here.
+    List the account's processing add-ons (transcription and PDF utilities)
+    with their enabled state. Read-only; no usage consumed. Video and image
+    add-ons are not listed here.
     """
     try:
         _bind_request_token()
@@ -544,7 +555,7 @@ def _source_files(tree) -> tuple:
     return files, hidden
 
 
-@mcp.tool(title="List project files", annotations=_READ_ONLY)
+@mcp.tool(title="List project files", annotations=_titled(_READ_ONLY, "List project files"))
 def dreamagent_list_files(project_id: int, folder: str = "") -> str:
     """
     List the source files of a DreamAgent project with their full
@@ -588,7 +599,7 @@ def dreamagent_list_files(project_id: int, folder: str = "") -> str:
     return out
 
 
-@mcp.tool(title="Read a project file", annotations=_READ_ONLY)
+@mcp.tool(title="Read a project file", annotations=_titled(_READ_ONLY, "Read a project file"))
 def dreamagent_read_file(project_id: int, file_path: str) -> str:
     """
     Read a source file from a DreamAgent project. file_path is the
@@ -671,7 +682,7 @@ def _apply_edits(content: str, edits) -> tuple:
     return content, notes
 
 
-@mcp.tool(title="Edit a project file (find & replace)", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Edit a project file (find & replace)", annotations=_titled(_WRITE_PUBLISH, "Edit a project file (find & replace)"))
 def dreamagent_edit_file(project_id: int, file_path: str, edits: list,
                          confirm: bool = False, auto_commit: bool = True) -> str:
     """
@@ -737,7 +748,7 @@ def dreamagent_edit_file(project_id: int, file_path: str, edits: list,
     return out
 
 
-@mcp.tool(title="Write a project file", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Write a project file", annotations=_titled(_WRITE_PUBLISH, "Write a project file"))
 def dreamagent_write_file(project_id: int, file_path: str, content: str,
                           confirm: bool = False, auto_commit: bool = True) -> str:
     """
@@ -794,7 +805,7 @@ def dreamagent_write_file(project_id: int, file_path: str, content: str,
     return out
 
 
-@mcp.tool(title="Show file changes vs last commit", annotations=_READ_ONLY)
+@mcp.tool(title="Show file changes vs last commit", annotations=_titled(_READ_ONLY, "Show file changes vs last commit"))
 def dreamagent_get_file_diff(project_id: int, file_path: str) -> str:
     """
     Git diff of one project file against the last commit — shows the
@@ -813,7 +824,7 @@ def dreamagent_get_file_diff(project_id: int, file_path: str) -> str:
     return f"Diff for '{d.get('path')}' vs last commit:\n{d.get('diff')}"
 
 
-@mcp.tool(title="Delete a project file", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Delete a project file", annotations=_titled(_WRITE_PUBLISH, "Delete a project file"))
 def dreamagent_delete_file(project_id: int, file_path: str,
                            confirm: bool = False, auto_commit: bool = True) -> str:
     """
@@ -849,7 +860,7 @@ def dreamagent_delete_file(project_id: int, file_path: str,
     return out
 
 
-@mcp.tool(title="Commit and push project changes", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Commit and push project changes", annotations=_titled(_WRITE_PUBLISH, "Commit and push project changes"))
 def dreamagent_commit_push(project_id: int, message: str = "",
                            confirm: bool = False) -> str:
     """
@@ -886,14 +897,14 @@ def dreamagent_commit_push(project_id: int, message: str = "",
     return f"Project {project_id}: {note}"
 
 
-@mcp.tool(title="List project version history", annotations=_READ_ONLY)
+@mcp.tool(title="List project version history", annotations=_titled(_READ_ONLY, "List project version history"))
 def dreamagent_list_commits(project_id: int, limit: int = 10) -> str:
     """
     Version history of a DreamAgent project — recent commits (hash,
     message, status, timestamp) from its persistent commit log, newest
     first. Use it to review what changed and when; the user can restore
-    any version from the DreamAgent dashboard version-history UI (mention
-    the short hash so they can find it).
+    any version from the DreamAgent dashboard version-history UI, where each
+    version is identified by its short hash.
     """
     try:
         _bind_request_token()
@@ -918,7 +929,7 @@ def dreamagent_list_commits(project_id: int, limit: int = 10) -> str:
             .format(project_id, "\n".join(lines), repo))
 
 
-@mcp.tool(title="Build and publish project", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Build and publish project", annotations=_titled(_WRITE_PUBLISH, "Build and publish project"))
 def dreamagent_build_publish(project_id: int, confirm: bool = False) -> str:
     """
     WRITE ACTION — build & publish a DreamAgent project: rebuilds the app
@@ -971,7 +982,7 @@ def dreamagent_build_publish(project_id: int, confirm: bool = False) -> str:
         "reports 'ready', then share the live URL.")
 
 
-@mcp.tool(title="Redesign UI from an image", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Redesign UI from an image", annotations=_titled(_WRITE_PUBLISH, "Redesign UI from an image"))
 def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str,
                            confirm: bool = False) -> str:
     """
@@ -1085,7 +1096,7 @@ def dreamagent_design_mode(project_id: int, image_base64: str, instructions: str
             f"project_id={project_id}) until done, then check the live site.{tail}")
 
 
-@mcp.tool(title="Create a new project", annotations=_CREATE_PUBLIC)
+@mcp.tool(title="Create a new project", annotations=_titled(_CREATE_PUBLIC, "Create a new project"))
 def dreamagent_create_project(
     name: str,
     project_type: str,
@@ -1205,7 +1216,7 @@ def dreamagent_create_project(
 # Tool 3 — project status
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Get project status", annotations=_READ_ONLY)
+@mcp.tool(title="Get project status", annotations=_titled(_READ_ONLY, "Get project status"))
 def dreamagent_get_project_status(project_id: int) -> str:
     """
     Get a project's creation/deployment state. Terminal states are 'ready'
@@ -1241,7 +1252,7 @@ def dreamagent_get_project_status(project_id: int) -> str:
 # Tool 4 — chat (edit/build via the AI agent)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Chat with the project agent", annotations=_WRITE_PUBLISH)
+@mcp.tool(title="Chat with the project agent", annotations=_titled(_WRITE_PUBLISH, "Chat with the project agent"))
 def dreamagent_chat(project_id: int, message: str,
                     session_key: str | None = None, new_session: bool = False) -> str:
     """
@@ -1304,7 +1315,7 @@ def dreamagent_chat(project_id: int, message: str,
 # Session management (mirrors the Telegram/Discord bot integrations)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="List project chat sessions", annotations=_READ_ONLY)
+@mcp.tool(title="List project chat sessions", annotations=_titled(_READ_ONLY, "List project chat sessions"))
 def dreamagent_list_sessions(project_id: int) -> str:
     """
     List a project's development sessions (conversation threads) with each
@@ -1336,7 +1347,7 @@ def dreamagent_list_sessions(project_id: int) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool(title="Create a chat session", annotations=_WRITE_SAFE)
+@mcp.tool(title="Create a chat session", annotations=_titled(_WRITE_SAFE, "Create a chat session"))
 def dreamagent_create_session(project_id: int, label: str = MCP_SESSION_LABEL) -> str:
     """
     Create a new development session for a project — a separate
@@ -1362,7 +1373,7 @@ def dreamagent_create_session(project_id: int, label: str = MCP_SESSION_LABEL) -
             f"to use this thread.")
 
 
-@mcp.tool(title="Release the project lock", annotations=_WRITE_DESTRUCTIVE)
+@mcp.tool(title="Release the project lock", annotations=_titled(_WRITE_DESTRUCTIVE, "Release the project lock"))
 def dreamagent_release_project_lock(project_id: int) -> str:
     """
     RECOVERY ONLY — releases a project's editing lock when a stale or
@@ -1389,7 +1400,7 @@ def dreamagent_release_project_lock(project_id: int) -> str:
 # Tool 5 — chat status (poll)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Get chat status", annotations=_READ_ONLY)
+@mcp.tool(title="Get chat status", annotations=_titled(_READ_ONLY, "Get chat status"))
 def dreamagent_get_chat_status(session_key: str, after: int = 0) -> str:
     """
     Get the progress and final status of one AI development session by its
@@ -1475,7 +1486,7 @@ def dreamagent_get_chat_status(session_key: str, after: int = 0) -> str:
 # Tool — edit progress by project (no session_key needed)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Get edit progress", annotations=_READ_ONLY)
+@mcp.tool(title="Get edit progress", annotations=_titled(_READ_ONLY, "Get edit progress"))
 def dreamagent_get_edit_progress(project_id: int) -> str:
     """
     Get the latest AI edit progress of a project by project id, without a
@@ -1550,7 +1561,7 @@ def dreamagent_get_edit_progress(project_id: int) -> str:
 # Tool 6 — cancel chat (safety valve)
 # ---------------------------------------------------------------------------
 
-@mcp.tool(title="Cancel the running chat", annotations=_WRITE_DESTRUCTIVE)
+@mcp.tool(title="Cancel the running chat", annotations=_titled(_WRITE_DESTRUCTIVE, "Cancel the running chat"))
 def dreamagent_cancel_chat(session_key: str) -> str:
     """
     DESTRUCTIVE — stops an AI edit that is currently running. For when the
@@ -1705,7 +1716,7 @@ def _chromium_binary() -> str:
     return found
 
 
-@mcp.tool(title="Screenshot a website page", annotations=_READ_ONLY)
+@mcp.tool(title="Screenshot a website page", annotations=_titled(_READ_ONLY, "Screenshot a website page"))
 def dreamagent_screenshot_website(url: str, width: int = 1280, height: int = 800):
     """WEBSITE PROJECTS ONLY — capture a screenshot of a DreamAgent-hosted
     page by URL: a deployed project's domain (e.g. my-app.dreamagent.cloud
@@ -1717,6 +1728,7 @@ def dreamagent_screenshot_website(url: str, width: int = 1280, height: int = 800
 
     No project id needed — just the URL. Only public http(s) pages;
     private/internal hosts are rejected.
+    API docs: https://dreamagent.cloud/mcp
 
     Args:
         url: absolute http(s) URL of the page to capture

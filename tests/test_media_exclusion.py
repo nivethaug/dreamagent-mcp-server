@@ -60,7 +60,8 @@ def test_media_generation_is_not_listed(live, fakes, monkeypatch):
     for gone in ("song", "video gen", "ai video", "image gen", "voiceover", "voice clone",
                  "lip sync", "music video", "tts"):
         assert gone not in low, gone
-    for stays in ("ffmpeg", "whisper", "pdf tools"):
+    assert "ffmpeg" not in low
+    for stays in ("whisper", "pdf tools"):
         assert stays in low, stays
     assert fakes.catalog_calls == 1
 
@@ -69,4 +70,5 @@ def test_the_filter_is_declared_at_module_level():
     server, _, _, _ = _mods()
     keys = server._MEDIA_GENERATION_KEYS
     assert {"song", "video-gen", "ai-video", "voiceover", "voice-clone",
-            "image-gen", "lip-sync"} <= keys
+            "image-gen", "lip-sync",
+            "ffmpeg", "remotion", "sharp", "video-utils"} <= keys
