@@ -146,6 +146,8 @@ class DreamAgentClient:
             423: "Session locked: another chat session owns this project. Wait or release it in the dashboard.",
         }
         hint = hints.get(resp.status_code, "")
+        if resp.status_code == 409 and detail:
+            hint = ""  # a 409 has many causes: the API's own reason is enough
         msg = f"{action} failed (HTTP {resp.status_code}): {detail}"
         if hint:
             msg += f" — {hint}"
