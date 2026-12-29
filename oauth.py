@@ -581,21 +581,36 @@ async def _dreamagent_login(email: str, password: str) -> Optional[dict]:
     return data
 
 
-async def _dreamagent_google_login(credential: str) -> Optional[dict]:
+class SignupRefused(Exception):
+    """The backend will not create another account from this network; str() is its reason."""
+
+
+async def _dreamagent_google_login(credential: str, visitor_ip: str = "") -> Optional[dict]:
     """Verify a Google ID token via the backend's POST /auth/google.
 
     The backend verifies the token against GOOGLE_CLIENT_ID and returns a
     DreamAgent session token (creating the user if it's their first login).
+
+    The backend sees this server as the caller, so we name the visitor: it limits
+    new free accounts per person's address. Raises SignupRefused over that limit.
     """
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{DREAMAGENT_API}/auth/google",
                 json={"credential": credential},
+                headers={"X-Signup-Address": visitor_ip},
             )
     except httpx.HTTPError as e:
         logger.warning("oauth google login call failed: %s", e)
         return None
+    if resp.status_code == 403:
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if isinstance(body, dict) and body.get("code") == "signup_limit":
+            raise SignupRefused(str(body.get("detail") or "This network cannot create another account."))
     if resp.status_code != 200:
         return None
     data = resp.json()
@@ -1074,7 +1089,12 @@ async def authorize_post(request: Request) -> Response:
     login = None
     if google_credential:
         # Google Sign-In path (users without a DreamAgent password)
-        login = await _dreamagent_google_login(google_credential)
+        try:
+            login = await _dreamagent_google_login(google_credential, ip)
+        except SignupRefused as e:
+            # Not a failed login: do not count it towards the login block.
+            logger.info("oauth: sign-up limit reached")
+            return _SignInPage(_authorize_page(fields["client_name"], fields, str(e)))
         if not login:
             _record_failure(ip)
             logger.info("oauth: failed google login from %s", ip)
